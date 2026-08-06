@@ -31,23 +31,21 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from copilot import CopilotClient, CopilotSession
-from copilot.generated.session_events import (
-    AssistantMessageData,
-    AssistantMessageDeltaData,
-    AssistantStreamingDeltaData,
-    SessionErrorData,
-    SessionIdleData,
-    ToolExecutionCompleteData,
-    ToolExecutionStartData,
+from copilot import (
+    CopilotClient,
+    CopilotSession,
+    PermissionHandler,
+    PermissionNoResult,
+    PermissionRequestResult,
+    SessionEventType,
 )
-from copilot.session import PermissionHandler, PermissionRequestResult
 
 from boxagent.agent.callback import AgentCallback
 from boxagent.agent.protocol import AgentBackend
 
 if TYPE_CHECKING:
     from boxagent.agent_env import AgentEnv
+    from boxagent.config import CopilotContextTier
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +56,7 @@ def _deny_all(request: Any, invocation: dict[str, str]) -> PermissionRequestResu
     Used in non-yolo mode until we wire interactive approval through a
     channel. The agent will just see tool-denied results and adapt.
     """
-    return PermissionRequestResult(kind="deny-once")  # type: ignore[arg-type]
+    return PermissionNoResult()
 
 
 # ── Shared client (class-level, refcounted) ───────────────────────────
@@ -119,6 +117,7 @@ class AgentSDKCopilot(AgentBackend):
     workspace: str = ""
     session_id: str | None = None
     model: str = ""
+    context_tier: "CopilotContextTier" = "long_context"
     agent: str = ""  # not used by Copilot SDK; kept for AgentBackend symmetry
     bot_name: str = ""
     yolo: bool = False
@@ -226,7 +225,10 @@ class AgentSDKCopilot(AgentBackend):
             # Allow per-turn model override even after session start.
             if model and model != self.model:
                 try:
-                    self._session.set_model(model)  # type: ignore[union-attr]
+                    await self._session.set_model(  # type: ignore[union-attr]
+                        model,
+                        context_tier=self.context_tier,
+                    )
                 except Exception as e:
                     logger.warning("Copilot set_model(%s) failed: %s", model, e)
 
@@ -324,6 +326,7 @@ class AgentSDKCopilot(AgentBackend):
             workspace=self.workspace,
             session_id=new_sid,
             model=self.model,
+            context_tier=self.context_tier,
             agent=self.agent,
             bot_name=self.bot_name,
             yolo=self.yolo,
@@ -378,9 +381,8 @@ class AgentSDKCopilot(AgentBackend):
             ),
             "on_event": self._on_event,
             "working_directory": self.workspace or None,
-            # Without streaming=True the SDK only emits the final
-            # AssistantMessageData; with it we also get
-            # AssistantStreamingDeltaData chunks during generation.
+            "context_tier": self.context_tier,
+            # Text increments arrive as assistant.message_delta events.
             "streaming": True,
         }
         if model:
@@ -424,65 +426,50 @@ class AgentSDKCopilot(AgentBackend):
             return
         data = event.data
 
-        if isinstance(data, AssistantStreamingDeltaData):
-            text = getattr(data, "content", "") or getattr(data, "delta", "")
-            if text:
+        if event.type == SessionEventType.ASSISTANT_MESSAGE_DELTA:
+            if data.delta_content:
                 self.record_received_stream = True
-                self._schedule(callback.on_stream(text))
+                self._schedule(callback.on_stream(data.delta_content))
             return
 
-        if isinstance(data, AssistantMessageDeltaData):
-            text = getattr(data, "content", "") or ""
-            if text:
-                self.record_received_stream = True
-                self._schedule(callback.on_stream(text))
+        if event.type == SessionEventType.ASSISTANT_MESSAGE:
+            # 流式 delta 后还会到达完整消息，fallback 只处理无 delta 的响应。
+            if not self.record_received_stream and data.content:
+                self._schedule(callback.on_stream(data.content))
             return
 
-        if isinstance(data, AssistantMessageData):
-            # Final assistant message. When streaming=True these arrive
-            # *after* the streaming deltas — emit only if we haven't seen
-            # any streaming chunks yet (defensive fallback). Otherwise
-            # the user would see the full text duplicated at the end.
-            if not self.record_received_stream:
-                text = getattr(data, "content", "") or ""
-                if text:
-                    self._schedule(callback.on_stream(text))
-            return
-
-        if isinstance(data, ToolExecutionStartData):
-            tool_id = getattr(data, "id", "") or getattr(data, "tool_id", "")
-            name = getattr(data, "tool_name", "") or getattr(data, "name", "")
-            args = getattr(data, "arguments", None) or getattr(data, "input", None) or {}
-            if isinstance(args, dict):
-                self._tool_inputs[tool_id] = dict(args)
-            self._tool_names[tool_id] = name
+        if event.type == SessionEventType.TOOL_EXECUTION_START:
+            arguments = data.arguments or {}
+            if isinstance(arguments, dict):
+                self._tool_inputs[data.tool_call_id] = dict(arguments)
+            self._tool_names[data.tool_call_id] = data.tool_name
             self._schedule(callback.on_tool_update(
-                tool_call_id=tool_id, title=name, status="in_progress",
-                input=args if isinstance(args, dict) else None,
+                tool_call_id=data.tool_call_id,
+                title=data.tool_name,
+                status="in_progress",
+                input=arguments if isinstance(arguments, dict) else None,
             ))
             return
 
-        if isinstance(data, ToolExecutionCompleteData):
-            tool_id = getattr(data, "id", "") or getattr(data, "tool_id", "")
-            name = self._tool_names.pop(tool_id, "") or getattr(data, "tool_name", "")
+        if event.type == SessionEventType.TOOL_EXECUTION_COMPLETE:
+            tool_id = data.tool_call_id
+            name = self._tool_names.pop(tool_id, "")
             input_dict = self._tool_inputs.pop(tool_id, {})
-            result = getattr(data, "result", None)
-            result_text = self._stringify_result(result)
+            result_text = self._stringify_result(data.result)
             self._schedule(callback.on_tool_call(
                 name=name, input=input_dict, result=result_text, tool_id=tool_id,
             ))
             return
 
-        if isinstance(data, SessionErrorData):
-            msg = getattr(data, "message", "") or "session error"
-            self._schedule(callback.on_error(msg))
+        if event.type == SessionEventType.SESSION_ERROR:
+            message = data.message or "session error"
+            self._schedule(callback.on_error(message))
             self.last_turn_failed = True
-            self.last_turn_error = msg
+            self.last_turn_error = message
             return
 
-        if isinstance(data, SessionIdleData):
+        if event.type == SessionEventType.SESSION_IDLE:
             self._turn_complete.set()
-            return
 
     def _schedule(self, coro: Any) -> None:
         """Fire-and-forget an async callback from the SDK's sync event hook."""

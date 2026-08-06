@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from copy import deepcopy
+from typing import Literal, cast
 
 import yaml
 
@@ -19,6 +20,9 @@ class ConfigError(Exception):
     """Raised when config validation fails."""
 
 
+CopilotContextTier = Literal["default", "long_context"]
+
+
 @dataclass
 class BotConfig:
     name: str
@@ -28,6 +32,7 @@ class BotConfig:
     allowed_users: list[int] = field(default_factory=list)
     telegram_allowed_users: list[int] = field(default_factory=list)
     model: str = ""
+    copilot_context_tier: CopilotContextTier = "long_context"
     agent: str = ""
     extra_skill_dirs: list[str] = field(default_factory=list)
     display_tool_calls: str = "summary"
@@ -443,6 +448,15 @@ def _parse_bot(
     if ai_backend not in ("claude-cli", "codex-cli", "agent-sdk-claude", "agent-sdk-copilot"):
         raise ConfigError(f"Bot '{name}': unknown ai_backend '{ai_backend}'")
 
+    copilot_context_tier = str(
+        raw.get("copilot_context_tier", "long_context") or "long_context"
+    )
+    if copilot_context_tier not in ("default", "long_context"):
+        raise ConfigError(
+            f"Bot '{name}': copilot_context_tier must be 'default' or 'long_context'"
+        )
+    copilot_context_tier = cast(CopilotContextTier, copilot_context_tier)
+
     extra_skill_dirs: list[str] = []
     config_base = Path(config_dir).expanduser() if config_dir else None
     for raw_dir in raw.get("extra_skill_dirs", []):
@@ -459,6 +473,7 @@ def _parse_bot(
         allowed_users=allowed_users,
         telegram_allowed_users=telegram_allowed_users,
         model=raw.get("model", ""),
+        copilot_context_tier=copilot_context_tier,
         agent=raw.get("agent", ""),
         extra_skill_dirs=extra_skill_dirs,
         display_tool_calls=display.get("tool_calls", "summary"),

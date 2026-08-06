@@ -78,7 +78,7 @@ src/boxagent/
 │   ├── protocol.py          AgentHistory Protocol（只读 transcript adapter）
 │   ├── claude.py            读 ~/.claude/projects/
 │   ├── codex.py             读 ~/.codex/sessions/
-│   ├── copilot.py           读 Copilot SDK 自己的 session
+│   ├── copilot.py           通过 Copilot SDK list_sessions/get_events 读原生 session
 │   └── factory.py           get_history(backend) 分发
 ├── tools/
 │   ├── registry.py          @boxagent_tool 装饰器 + tools_for() / env_capabilities()

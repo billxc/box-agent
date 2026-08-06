@@ -3,7 +3,7 @@
 Copilot CLI keeps its own session store. The SDK exposes
 ``client.list_sessions()`` / ``client.get_session_metadata()`` /
 ``client.list_sessions(filter=...)``. Reading a transcript requires
-attaching a (passive) session and pulling ``get_messages()``.
+attaching a (passive) session and pulling ``get_events()``.
 
 Lifecycle: this class spins up its own ``CopilotClient`` lazily and
 stops it on ``close()``. It does NOT share the
@@ -14,9 +14,10 @@ any backend instance exists.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
+
+from copilot import SessionEventType
 
 from boxagent.history.protocol import Message, ProjectInfo, SessionInfo
 
@@ -129,7 +130,7 @@ class CopilotAgentHistory:
     async def read_messages(
         self, session_id: str, project_id: str = "",
     ) -> list[Message]:
-        # The SDK exposes get_messages() on a CopilotSession instance, so
+        # The SDK exposes get_events() on a CopilotSession instance, so
         # we have to attach (resume) the session then read its history.
         # We do NOT create a permission handler that approves anything —
         # this is a read-only attach; if the caller invokes anything that
@@ -146,15 +147,9 @@ class CopilotAgentHistory:
             logger.warning("resume_session(%s) failed: %s", session_id, e)
             return []
         try:
-            events_or_coro = session.get_messages()
-            # Some SDK versions return list directly, newer versions return a
-            # coroutine — accept both.
-            if asyncio.iscoroutine(events_or_coro):
-                events = await events_or_coro
-            else:
-                events = events_or_coro
+            events = await session.get_events()
         except Exception as e:
-            logger.warning("get_messages(%s) failed: %s", session_id, e)
+            logger.warning("get_events(%s) failed: %s", session_id, e)
             events = []
         finally:
             try:
@@ -197,22 +192,12 @@ class CopilotAgentHistory:
         # AssistantMessageData / UserMessageData / etc. We only surface
         # the user/assistant text; tool/permission events are intentionally
         # dropped (they're SDK-internal lifecycle, not transcript content).
-        try:
-            from copilot.generated.session_events import (
-                AssistantMessageData,
-                UserMessageData,
-            )
-        except ImportError:
-            return []
         out: list[Message] = []
         for event in events:
-            data = getattr(event, "data", None)
-            if isinstance(data, AssistantMessageData):
-                text = getattr(data, "content", "") or ""
-                if text:
-                    out.append(Message(role="assistant", text=text))
-            elif isinstance(data, UserMessageData):
-                text = getattr(data, "content", "") or getattr(data, "message", "") or ""
-                if text:
-                    out.append(Message(role="user", text=text))
+            if event.type == SessionEventType.ASSISTANT_MESSAGE:
+                if event.data.content:
+                    out.append(Message(role="assistant", text=event.data.content))
+            elif event.type == SessionEventType.USER_MESSAGE:
+                if event.data.content:
+                    out.append(Message(role="user", text=event.data.content))
         return out

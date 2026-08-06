@@ -88,7 +88,18 @@ uv run boxagent doctor --fix
 
 # Run
 uv run boxagent
+
+# Optional: install the working tree as a global editable tool
+uv tool install . --editable --force
 ```
+
+Editable install points directly at the working tree, including uncommitted changes. After source-only changes, do not reinstall dependencies; just restart the service:
+
+```bash
+easy-service restart boxagent
+```
+
+Re-run `uv tool install . --editable --force` only after changing project metadata or dependencies. Do not add `--reinstall`, which forces the large SDK runtime wheels to be installed again.
 
 `doctor --fix` checks and installs: uv, Node.js, Claude CLI, Codex CLI.
 
@@ -129,6 +140,7 @@ bots:
   my-bot:
     ai_backend: claude-cli       # claude-cli | codex-cli | agent-sdk-claude | agent-sdk-copilot
     model: opus                  # backend-specific model name, passed through as-is
+    copilot_context_tier: long_context  # Copilot default; set default to opt out of extended context
     agent: ""                    # used by claude-cli; ignored by codex-cli
     workspace: ~/projects
     display_name: "My Bot"       # shown in web UI sidebar; defaults to bot name

@@ -59,7 +59,7 @@ Hypercorn + curl 验 h2）。
 prior-knowledge 前导，只在 TLS 上靠 ALPN 升级；curl `--http2-prior-knowledge` 直接
 跑 h2c，正是 devtunnel 终结 TLS 后对本机 origin 的连法。
 
-**改的文件**：`pyproject.toml`（+`starlette` +`hypercorn[h2]`）、
+**改的文件**：`pyproject.toml`（+`starlette` +`hypercorn`；0.18 已直接依赖 `h2`）、
 `transports/web/server.py`（整体重写为 Starlette）、`web_error_middleware.py`（+Starlette
 版）、`cluster/http_routes.py`（register 追加到 routes 列表）、`cluster/registry.py`
 （handle_ws 改 Starlette WS）、`cluster/request_reply.py`（dispatch/handle_guest_ws 适配
@@ -469,3 +469,13 @@ WC 化后每个组件都要肉眼手验，迟早漏。加自动测试，但**不
 - `BaseCLIProcess.stop()` 先封住新 send，再取消 active + queued ownership、停 worker、drain queue，并逐个 settle completion；dead backend 拒绝新 send。serial worker 隔离 `callback.on_error` 的二次异常，保留原 backend diagnostics 并继续后续 turn。Copilot shared client 先在 lock 内成功 `start()`，再 publish/refcount；startup exception 或 cancellation 会 cleanup provisional client，下一次 acquire 从全新 client 开始。Copilot preflight STOP 直接取消 tracked turn task 并立即返回，不等待可能挂死的 client/session startup；Router/pool ownership 仍由 `send()` 保持到 transactional cleanup 真结束，且 cancellation check 保证不会进入 `_session.send()`。
 
 **测试**：`test_router_session_activity.py` 覆盖 queue 顺序/合并、STOP 有无 queue、`/compact` exclusion/drain、partial STOP/failed outcome、command/continuation 双失败与 `/new`/`/resume`/`/model`/`/cd`/`/backend` active-turn races；concrete Codex/Copilot tests 覆盖 pre-spawn/preflight cancel、queue shutdown、callback failure 和 transactional shared startup；`test_web_session_activity_route.py` 覆盖本机/跨机 GET+POST 与 JSON/selector validation；`test_web_multiplex.py` 锁定 ack 安装顺序、重复订阅和未知帧；Node built-in tests 覆盖真实 `textContent` escaping、stop-in-flight、stale failure guards、非权威 presentation 与 reconnect ack。全量 **1039 passed + 7 deselected**，Node **103 passed**。
+
+## 2026-08-06 — SDK 精确锁版并升级 Copilot 至 1.0.8（yait #108）
+
+**背景**：`uv tool install .` 按 `pyproject.toml` 重新解析，不使用项目 lock；范围依赖会追公司镜像最新版本。`claude-agent-sdk` 平台 wheel 内含约 70–90 MiB runtime，反复 `--reinstall` 代价高；公司镜像同步又落后于 PyPI 最新 Copilot stable。
+
+**决定**：精确锁定 `claude-agent-sdk==0.2.124` 与 `github-copilot-sdk==1.0.8`，版本选择落后上游约两周以留出镜像同步时间。lock 继续记录公开 PyPI URL，不提交公司内部 feed。Copilot event adapter 改按公开 `SessionEventType` 判别，并从 `assistant.message_delta.delta_content` 取流式文本；非 yolo permission handler 返回公开 `PermissionNoResult`；tool 失败使用合法的 `result_type="failure"`；history 通过 `get_events()` 转换 transcript；per-turn model switch 必须 await。`sessions.fork` 暂无公开高层封装，唯一例外继续使用 generated typed RPC，并由真实 fork smoke 锁定。
+
+**1M context**：SDK 的 create/resume/set_model 都支持 `context_tier="long_context"`；本机账号的 model catalog 对 `gpt-5.6-sol/terra/luna` 和 `gpt-5.5/5.4` 报 `max_context_window_tokens=1,050,000`、`max_prompt_tokens=922,000`。BoxAgent 的 `BotConfig.copilot_context_tier` 默认 `long_context`，新建、恢复、fork 和 `/model` 切换全程传递；需要节省 extended-context credit 或兼容特殊 provider 时可显式设为 `default`。`ModelLimitsOverride` 不能突破服务端额度，不能拿它伪造 1M。
+
+**验证**：精确版本 `claude-agent-sdk 0.2.124` / `github-copilot-sdk 1.0.8` 下，全量 Python **1049 passed + 7 deselected**、Node **103 passed**、pyright 0 error、naming audit 无新增；真实 Copilot runtime 验证 model catalog、1M long-context send、BoxAgent streaming、session resume、STOP/cancel、history `get_events()` 与 fork 全通过；默认 long context 分别用 `gpt-5.6-sol`（1.05M catalog）和 `gpt-5-mini`（264K catalog）实发成功，后者确认 runtime 对非 1M model 不会因 tier 参数报错。

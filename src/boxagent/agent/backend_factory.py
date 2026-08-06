@@ -46,6 +46,7 @@ def create_backend(
             workspace=bot_config.workspace,
             session_id=session_id,
             model=bot_config.model,
+            context_tier=bot_config.copilot_context_tier,
             agent=bot_config.agent,
             bot_name=bot_config.name,
             yolo=bot_config.yolo,

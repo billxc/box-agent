@@ -1,1 +1,1 @@
-uv tool install . --reinstall --force
+uv tool install . --editable --force
