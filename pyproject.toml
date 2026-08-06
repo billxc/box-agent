@@ -30,7 +30,7 @@ dependencies = [
     "hypercorn[h2]>=0.17",
     "croniter>=2.0",
     "claude-agent-sdk>=0.2.110",
-    "github-copilot-sdk>=0.3.0",
+    "github-copilot-sdk>=1.0.9",
     "dowhen>=0.1.0",
 ]
 

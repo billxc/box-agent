@@ -119,6 +119,61 @@ class TestCodexParsing:
         assert {s.session_id for s in a_sessions} == {"sid-0", "sid-2"}
 
 
+class TestCopilotEventConversion:
+    @pytest.mark.asyncio
+    async def test_read_messages_uses_sdk_get_events(self):
+        from types import SimpleNamespace
+        from copilot import SessionEventType
+
+        class Session:
+            disconnected = False
+
+            async def get_events(self):
+                return [SimpleNamespace(
+                    type=SessionEventType.ASSISTANT_MESSAGE,
+                    data=SimpleNamespace(content="response"),
+                )]
+
+            async def disconnect(self):
+                self.disconnected = True
+
+        session = Session()
+
+        class Client:
+            async def resume_session(self, _session_id, **_options):
+                return session
+
+        history = CopilotAgentHistory(client=Client())
+        messages = await history.read_messages("session-1")
+
+        assert [(message.role, message.text) for message in messages] == [
+            ("assistant", "response"),
+        ]
+        assert session.disconnected is True
+
+    def test_uses_public_event_types_for_transcript_messages(self):
+        from types import SimpleNamespace
+        from copilot import SessionEventType
+
+        events = [
+            SimpleNamespace(
+                type=SessionEventType.USER_MESSAGE,
+                data=SimpleNamespace(content="hello"),
+            ),
+            SimpleNamespace(
+                type=SessionEventType.ASSISTANT_MESSAGE,
+                data=SimpleNamespace(content="hi"),
+            ),
+        ]
+
+        messages = CopilotAgentHistory._convert_events(events)
+
+        assert [(message.role, message.text) for message in messages] == [
+            ("user", "hello"),
+            ("assistant", "hi"),
+        ]
+
+
 class TestDataclasses:
     def test_project_info_minimal(self):
         p = ProjectInfo(project_id="proj1", label="proj1")

@@ -275,6 +275,7 @@ async def cmd_backend(router: "Router", msg: "IncomingMessage", channel: "Channe
         ai_backend=new_kind,
         workspace=old_backend.workspace,
         model=old_backend.model or "",
+        copilot_context_tier=router.copilot_context_tier,
         agent=old_backend.agent or "",
         yolo=bool(old_backend.yolo),
     )

@@ -129,6 +129,7 @@ bots:
   my-bot:
     ai_backend: claude-cli       # claude-cli | codex-cli | agent-sdk-claude | agent-sdk-copilot
     model: opus                  # backend-specific model name, passed through as-is
+    copilot_context_tier: long_context  # Copilot default; set default to opt out of extended context
     agent: ""                    # used by claude-cli; ignored by codex-cli
     workspace: ~/projects
     display_name: "My Bot"       # shown in web UI sidebar; defaults to bot name

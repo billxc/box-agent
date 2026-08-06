@@ -31,17 +31,14 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from copilot import CopilotClient, CopilotSession
-from copilot.generated.session_events import (
-    AssistantMessageData,
-    AssistantMessageDeltaData,
-    AssistantStreamingDeltaData,
-    SessionErrorData,
-    SessionIdleData,
-    ToolExecutionCompleteData,
-    ToolExecutionStartData,
+from copilot import (
+    CopilotClient,
+    CopilotSession,
+    PermissionHandler,
+    PermissionNoResult,
+    PermissionRequestResult,
+    SessionEventType,
 )
-from copilot.session import PermissionHandler, PermissionRequestResult
 
 from boxagent.agent.callback import AgentCallback
 from boxagent.agent.protocol import AgentBackend
@@ -58,7 +55,7 @@ def _deny_all(request: Any, invocation: dict[str, str]) -> PermissionRequestResu
     Used in non-yolo mode until we wire interactive approval through a
     channel. The agent will just see tool-denied results and adapt.
     """
-    return PermissionRequestResult(kind="deny-once")  # type: ignore[arg-type]
+    return PermissionNoResult()
 
 
 # ── Shared client (class-level, refcounted) ───────────────────────────
@@ -119,6 +116,7 @@ class AgentSDKCopilot(AgentBackend):
     workspace: str = ""
     session_id: str | None = None
     model: str = ""
+    context_tier: Literal["default", "long_context"] = "long_context"
     agent: str = ""  # not used by Copilot SDK; kept for AgentBackend symmetry
     bot_name: str = ""
     yolo: bool = False
@@ -226,7 +224,10 @@ class AgentSDKCopilot(AgentBackend):
             # Allow per-turn model override even after session start.
             if model and model != self.model:
                 try:
-                    self._session.set_model(model)  # type: ignore[union-attr]
+                    await self._session.set_model(  # type: ignore[union-attr]
+                        model,
+                        context_tier=self.context_tier,
+                    )
                 except Exception as e:
                     logger.warning("Copilot set_model(%s) failed: %s", model, e)
 
@@ -324,6 +325,7 @@ class AgentSDKCopilot(AgentBackend):
             workspace=self.workspace,
             session_id=new_sid,
             model=self.model,
+            context_tier=self.context_tier,
             agent=self.agent,
             bot_name=self.bot_name,
             yolo=self.yolo,
@@ -378,6 +380,7 @@ class AgentSDKCopilot(AgentBackend):
             ),
             "on_event": self._on_event,
             "working_directory": self.workspace or None,
+            "context_tier": self.context_tier,
             # Without streaming=True the SDK only emits the final
             # AssistantMessageData; with it we also get
             # AssistantStreamingDeltaData chunks during generation.
@@ -423,22 +426,29 @@ class AgentSDKCopilot(AgentBackend):
         if callback is None:
             return
         data = event.data
+        event_type = getattr(event.type, "value", event.type)
 
-        if isinstance(data, AssistantStreamingDeltaData):
+        if event_type == SessionEventType.ASSISTANT_STREAMING_DELTA.value:
+            # Newer runtimes use this event only for cumulative byte progress;
+            # older runtimes may still include text, so keep the fallback.
             text = getattr(data, "content", "") or getattr(data, "delta", "")
             if text:
                 self.record_received_stream = True
                 self._schedule(callback.on_stream(text))
             return
 
-        if isinstance(data, AssistantMessageDeltaData):
-            text = getattr(data, "content", "") or ""
+        if event_type == SessionEventType.ASSISTANT_MESSAGE_DELTA.value:
+            text = (
+                getattr(data, "delta_content", "")
+                or getattr(data, "content", "")
+                or ""
+            )
             if text:
                 self.record_received_stream = True
                 self._schedule(callback.on_stream(text))
             return
 
-        if isinstance(data, AssistantMessageData):
+        if event_type == SessionEventType.ASSISTANT_MESSAGE.value:
             # Final assistant message. When streaming=True these arrive
             # *after* the streaming deltas — emit only if we haven't seen
             # any streaming chunks yet (defensive fallback). Otherwise
@@ -449,21 +459,29 @@ class AgentSDKCopilot(AgentBackend):
                     self._schedule(callback.on_stream(text))
             return
 
-        if isinstance(data, ToolExecutionStartData):
-            tool_id = getattr(data, "id", "") or getattr(data, "tool_id", "")
+        if event_type == SessionEventType.TOOL_EXECUTION_START.value:
+            tool_id = (
+                getattr(data, "tool_call_id", "")
+                or getattr(data, "id", "")
+                or getattr(data, "tool_id", "")
+            )
             name = getattr(data, "tool_name", "") or getattr(data, "name", "")
-            args = getattr(data, "arguments", None) or getattr(data, "input", None) or {}
-            if isinstance(args, dict):
-                self._tool_inputs[tool_id] = dict(args)
+            arguments = getattr(data, "arguments", None) or getattr(data, "input", None) or {}
+            if isinstance(arguments, dict):
+                self._tool_inputs[tool_id] = dict(arguments)
             self._tool_names[tool_id] = name
             self._schedule(callback.on_tool_update(
                 tool_call_id=tool_id, title=name, status="in_progress",
-                input=args if isinstance(args, dict) else None,
+                input=arguments if isinstance(arguments, dict) else None,
             ))
             return
 
-        if isinstance(data, ToolExecutionCompleteData):
-            tool_id = getattr(data, "id", "") or getattr(data, "tool_id", "")
+        if event_type == SessionEventType.TOOL_EXECUTION_COMPLETE.value:
+            tool_id = (
+                getattr(data, "tool_call_id", "")
+                or getattr(data, "id", "")
+                or getattr(data, "tool_id", "")
+            )
             name = self._tool_names.pop(tool_id, "") or getattr(data, "tool_name", "")
             input_dict = self._tool_inputs.pop(tool_id, {})
             result = getattr(data, "result", None)
@@ -473,14 +491,14 @@ class AgentSDKCopilot(AgentBackend):
             ))
             return
 
-        if isinstance(data, SessionErrorData):
-            msg = getattr(data, "message", "") or "session error"
-            self._schedule(callback.on_error(msg))
+        if event_type == SessionEventType.SESSION_ERROR.value:
+            message = getattr(data, "message", "") or "session error"
+            self._schedule(callback.on_error(message))
             self.last_turn_failed = True
-            self.last_turn_error = msg
+            self.last_turn_error = message
             return
 
-        if isinstance(data, SessionIdleData):
+        if event_type == SessionEventType.SESSION_IDLE.value:
             self._turn_complete.set()
             return
 

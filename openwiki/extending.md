@@ -110,6 +110,7 @@ bots:
     ai_backend: claude-cli          # claude-cli | codex-cli | agent-sdk-claude | agent-sdk-copilot
     workspace: ~/mywork
     model: sonnet
+    copilot_context_tier: long_context  # Copilot 默认；设 default 关闭 extended context
     enabled_on_nodes: [mbp]         # 空 = 所有 node 都跑
     yolo: false
     channels:
@@ -124,7 +125,7 @@ node_overrides:           # 可选；按 node_id 深合并覆盖
     bots: { mybot: { model: opus } }
 ```
 
-- **`BotConfig`**（`config.py:22`）：`name` / `ai_backend` / `workspace` / `telegram_token` / `allowed_users` / `model` / `agent` / `extra_skill_dirs` / `display_tool_calls` / `display_name` / `enabled_on_nodes` / `yolo` / `web_enabled` / `passthrough`。
+- **`BotConfig`**（`config.py:22`）：`name` / `ai_backend` / `workspace` / `telegram_token` / `allowed_users` / `model` / `copilot_context_tier`（`long_context` 默认 / `default` opt-out）/ `agent` / `extra_skill_dirs` / `display_tool_calls` / `display_name` / `enabled_on_nodes` / `yolo` / `web_enabled` / `passthrough`。
 - **`AppConfig`**（`config.py:42`）：node/web/cluster/notify 顶层字段 + `bots`。cluster 的 `host_priority` / `my_host_index` / token 由 `load_config` 从 `cluster:` 块推导。
 - 校验硬失败：未知 `ai_backend`、`node_overrides` 非 mapping、telegram `bot_id` 找不到等，`raise ConfigError`。
 - 环境变量覆盖：`BOXAGENT_GLOBAL_LOG_LEVEL` / `BOXAGENT_WEB_PORT` / `BOXAGENT_WEB_TOKEN` / `BOXAGENT_CLUSTER_TOKEN` 等。

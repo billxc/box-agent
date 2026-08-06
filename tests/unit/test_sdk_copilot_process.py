@@ -21,6 +21,7 @@ class TestAgentSDKCopilot:
         assert backend.supports_session_persistence is True
         assert backend.last_turn_failed is False
         assert backend.last_turn_error == ""
+        assert backend.context_tier == "long_context"
 
     def test_start_is_sync_marker(self):
         from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
@@ -30,6 +31,93 @@ class TestAgentSDKCopilot:
         # Real client/session not yet created — that happens on first send.
         assert backend._client is None
         assert backend._session is None
+
+    def test_non_yolo_permission_handler_returns_public_no_result(self):
+        from boxagent.agent.sdk_copilot_process import _deny_all
+
+        result = _deny_all(object(), {})
+
+        assert type(result).__name__ == "PermissionNoResult"
+
+    def test_backend_uses_public_event_api(self):
+        import inspect
+        import boxagent.agent.sdk_copilot_process as module
+
+        assert "copilot.generated.session_events" not in inspect.getsource(module)
+
+    @pytest.mark.asyncio
+    async def test_message_delta_uses_public_event_type_and_delta_content(self):
+        from types import SimpleNamespace
+        from copilot import SessionEventType
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+
+        chunks = []
+
+        class Callback:
+            async def on_stream(self, text):
+                chunks.append(text)
+
+        backend = AgentSDKCopilot(workspace="/tmp", bot_name="t")
+        backend._active_callback = Callback()
+        backend._on_event(SimpleNamespace(
+            type=SessionEventType.ASSISTANT_MESSAGE_DELTA,
+            data=SimpleNamespace(delta_content="streamed"),
+        ))
+        await asyncio.sleep(0)
+
+        assert chunks == ["streamed"]
+        assert backend.record_received_stream is True
+
+    @pytest.mark.asyncio
+    async def test_per_turn_model_switch_awaits_sdk_method(self):
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+
+        switched_models = []
+        backend = AgentSDKCopilot(workspace="/tmp", model="old-model", bot_name="t")
+
+        class Session:
+            async def set_model(self, model, *, context_tier=None):
+                switched_models.append((model, context_tier))
+
+            async def send(self, _message):
+                backend._turn_complete.set()
+
+        backend._session = Session()
+        backend._client = object()
+
+        await backend.send("hello", object(), model="new-model")
+
+        assert switched_models == [("new-model", "long_context")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("session_id", [None, "session-existing"])
+    async def test_create_and_resume_default_to_long_context(self, session_id):
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+
+        options_seen = []
+
+        class Session:
+            session_id = "session-created"
+
+        class Client:
+            async def create_session(self, **options):
+                options_seen.append(options)
+                return Session()
+
+            async def resume_session(self, _session_id, **options):
+                options_seen.append(options)
+                return Session()
+
+        backend = AgentSDKCopilot(
+            workspace="/tmp",
+            session_id=session_id,
+            bot_name="t",
+        )
+        backend._client = Client()
+
+        await backend._ensure_session(model="", chat_id="chat")
+
+        assert options_seen[0]["context_tier"] == "long_context"
 
     @pytest.mark.asyncio
     async def test_cancel_when_idle_no_session(self):
@@ -287,12 +375,14 @@ class TestFactoryWiring:
         config = BotConfig(
             name="t", ai_backend="agent-sdk-copilot",
             workspace="/tmp", model="gpt-5",
+            copilot_context_tier="default",
         )
         backend = create_backend(config, session_id="s-9")
         assert isinstance(backend, AgentSDKCopilot)
         assert backend.session_id == "s-9"
         assert backend.workspace == "/tmp"
         assert backend.model == "gpt-5"
+        assert backend.context_tier == "default"
 
     def test_supports_persistent_session_includes_sdk_copilot(self):
         from boxagent.agent.agent_manager import _supports_persistent_session
@@ -311,6 +401,7 @@ class TestFactoryWiring:
               cop:
                 ai_backend: agent-sdk-copilot
                 workspace: /tmp/cop
+                copilot_context_tier: default
                 channels:
                   telegram:
                     token: "123:ABC"
@@ -319,6 +410,23 @@ class TestFactoryWiring:
         (tmp_path / "config.yaml").write_text(config)
         config = load_config(tmp_path)
         assert config.bots["cop"].ai_backend == "agent-sdk-copilot"
+        assert config.bots["cop"].copilot_context_tier == "default"
+
+    def test_config_rejects_unknown_copilot_context_tier(self, tmp_path):
+        from textwrap import dedent
+        from boxagent.config import ConfigError, load_config
+
+        (tmp_path / "config.yaml").write_text(dedent("""\
+            global: {}
+            bots:
+              cop:
+                ai_backend: agent-sdk-copilot
+                workspace: /tmp/cop
+                copilot_context_tier: enormous
+        """))
+
+        with pytest.raises(ConfigError, match="copilot_context_tier"):
+            load_config(tmp_path)
 
 
 class TestSharedClient:

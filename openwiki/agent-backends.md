@@ -61,11 +61,13 @@
 
 ### AgentSDKCopilot（`sdk_copilot_process.py`）
 
+- 依赖 `github-copilot-sdk>=1.0.9`。事件翻译只依赖公开的 `SessionEventType`；文本增量读 `assistant.message_delta.delta_content`，历史读取用 `CopilotSession.get_events()`。
 - **共享 class 级 `CopilotClient`**（子进程，启动 ~7s），refcount 记数（`_acquire_shared_client` / `_release_shared_client`）。SessionPool size N → N 个 backend 实例，但都 multiplex 到同一个 CLI 子进程。shared lock 内先把 provisional client `start()` 成功，再 publish 到 global 并加 refcount；startup exception / `CancelledError` 会先 cleanup provisional client，global 仍为空，下一次 acquire 必然新建。per-turn cancel token 与 active task 在 client/session preflight 前建立；startup 中 STOP 会取消该 task 并立即返回，不等待慢或挂死的 startup。`send()` / Router 仍持有 turn 与 pool ownership，直到事务性 provisional cleanup 真正完成；本轮绝不进入 `_session.send()`，下一轮会用全新 client/session 继续。
-- 每实例一个 `CopilotSession`，首个 `send` 懒建（或 `resume_session`）。
+- 每实例一个 `CopilotSession`，首个 `send` 懒建（或 `resume_session`）。per-turn `/model` 切换会 `await session.set_model()`。
 - **system_message 只能在 create_session 时给**（append 模式），首轮的 append_system_prompt 会粘住整个 session —— 要刷新只能 `reset_session`（`/new` `/compact` `/backend` 都会）。
-- 非 yolo 模式 **拒绝所有工具调用**（`_deny_all`，`sdk_copilot_process.py:55`）—— 交互式审批还没接。
-- `streaming=True` 才有增量 delta；`fork_and_send` 走 SDK 的 `sessions.fork` RPC。
+- 非 yolo 模式 **拒绝所有工具调用**（返回 SDK 的公开 `PermissionNoResult`）—— 交互式审批还没接。
+- `streaming=True` 才有增量 delta；`fork_and_send` 走 SDK 尚未提供高层封装的 `sessions.fork` typed RPC。
+- 创建、恢复 session 和 per-turn `/model` 切换都传 `context_tier="long_context"`；这是 `BotConfig.copilot_context_tier` 的默认值。只在需要降低 credit 消耗或兼容特殊 provider 时显式配置 `copilot_context_tier: default`。不要把 `ModelLimitsOverride` 当作扩容手段，它只描述/覆盖 runtime 解析到的 model capability，不能突破账号与模型实际配额。
 
 ## AgentManager：per-bot 生命周期 + watchdog
 

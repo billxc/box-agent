@@ -229,6 +229,7 @@ class AgentManager:
             workspace=bot_config.workspace,
             extra_skill_dirs=bot_config.extra_skill_dirs,
             ai_backend=bot_config.ai_backend,
+            copilot_context_tier=bot_config.copilot_context_tier,
             on_backend_switched=self.on_backend_switched,
             telegram_token=bot_config.telegram_token,
         )
