@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from copilot import SessionEventType
+
 from boxagent.history.protocol import Message, ProjectInfo, SessionInfo
 
 if TYPE_CHECKING:
@@ -190,18 +192,12 @@ class CopilotAgentHistory:
         # AssistantMessageData / UserMessageData / etc. We only surface
         # the user/assistant text; tool/permission events are intentionally
         # dropped (they're SDK-internal lifecycle, not transcript content).
-        from copilot import SessionEventType
-
         out: list[Message] = []
         for event in events:
-            data = getattr(event, "data", None)
-            event_type = getattr(getattr(event, "type", None), "value", getattr(event, "type", None))
-            if event_type == SessionEventType.ASSISTANT_MESSAGE.value:
-                text = getattr(data, "content", "") or ""
-                if text:
-                    out.append(Message(role="assistant", text=text))
-            elif event_type == SessionEventType.USER_MESSAGE.value:
-                text = getattr(data, "content", "") or getattr(data, "message", "") or ""
-                if text:
-                    out.append(Message(role="user", text=text))
+            if event.type == SessionEventType.ASSISTANT_MESSAGE:
+                if event.data.content:
+                    out.append(Message(role="assistant", text=event.data.content))
+            elif event.type == SessionEventType.USER_MESSAGE:
+                if event.data.content:
+                    out.append(Message(role="user", text=event.data.content))
         return out

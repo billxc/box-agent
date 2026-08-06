@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Awaitable, Callable, Literal
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from boxagent.transports.base import Channel, IncomingMessage
 from boxagent.agent.protocol import AgentBackend
@@ -19,6 +19,7 @@ from boxagent.router.commands.registry import COMMAND_REGISTRY
 if TYPE_CHECKING:
     from boxagent.agent.callback import AgentCallback
     from boxagent.agent_env import AgentEnv
+    from boxagent.config import CopilotContextTier
     from boxagent.sessions import BaseSessionPool, Storage
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ class Router:
     workspace: str = ""
     extra_skill_dirs: list[str] = field(default_factory=list)
     ai_backend: str = "claude-cli"
-    copilot_context_tier: Literal["default", "long_context"] = "long_context"
+    copilot_context_tier: "CopilotContextTier" = "long_context"
     on_backend_switched: Callable[[str, AgentBackend, str], Awaitable[None]] | None = None
     on_activity_change: Callable[[str, dict[str, object]], None] | None = None
     telegram_token: str = ""      # from BotConfig at startup
