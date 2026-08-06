@@ -70,7 +70,11 @@ def format_sessions_list(
     if parsed["page"] > 1:
         page = parsed["page"]
 
-    entries = _load_all_unified_sessions(storage=storage, workspace=workspace)
+    entries = _load_all_unified_sessions(
+        storage=storage,
+        workspace=workspace,
+        backend_filter=parsed["backend"],
+    )
 
     # Hex prefix shortcut
     remaining_query = parsed["query"]

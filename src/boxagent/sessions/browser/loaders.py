@@ -78,24 +78,30 @@ def _claude_session_to_unified(s: SessionInfo) -> dict:
 def _load_all_unified_sessions(
     storage: "Storage | None" = None,
     workspace: str = "",
+    backend_filter: str = "",
 ) -> list[dict]:
-    """Merge Claude + BoxAgent session_history + Codex sessions.
+    """Merge native history with BoxAgent session annotations.
 
     Returns a list of dicts with a common schema, sorted by modified desc.
     """
     unified: dict[str, dict] = {}
+    load_claude = not backend_filter or backend_filter in (
+        "claude-cli", "agent-sdk-claude",
+    )
+    load_codex = not backend_filter or backend_filter == "codex-cli"
 
     # 1) Claude — via ClaudeAgentHistory (SDK)
-    claude_history = ClaudeAgentHistory()
-    try:
-        for project in claude_history.list_projects_sync():
-            for s in claude_history.list_sessions_sync(project.project_id):
-                if not s.session_id:
-                    continue
-                unified[s.session_id] = _claude_session_to_unified(s)
-    except Exception:
-        # SDK can fail (e.g. Claude not installed); leave Claude empty.
-        pass
+    if load_claude:
+        claude_history = ClaudeAgentHistory()
+        try:
+            for project in claude_history.list_projects_sync():
+                for session in claude_history.list_sessions_sync(project.project_id):
+                    if not session.session_id:
+                        continue
+                    unified[session.session_id] = _claude_session_to_unified(session)
+        except Exception:
+            # SDK can fail (e.g. Claude not installed); leave Claude empty.
+            pass
 
     # 2) BoxAgent session_history.yaml — overlays annotations onto Claude
     # entries above, and adds standalone entries for sessions BoxAgent
@@ -144,48 +150,44 @@ def _load_all_unified_sessions(
                 }
 
     # 3) Codex — via CodexAgentHistory
-    codex_history: CodexAgentHistory | None = None
-    try:
-        codex_history = CodexAgentHistory(codex_dir=CODEX_DIR)
-        codex_sessions = codex_history.list_sessions_sync(workspace or "")
-    except Exception:
-        codex_sessions = []
-        codex_history = None
-    for s in codex_sessions:
-        sid = s.session_id
-        if not sid:
+    codex_sessions: list[SessionInfo] = []
+    codex_session_paths: dict[str, Path] = {}
+    if load_codex:
+        try:
+            codex_history = CodexAgentHistory(codex_dir=CODEX_DIR)
+            codex_sessions, codex_session_paths = (
+                codex_history.list_sessions_with_paths_sync(workspace or "")
+            )
+        except Exception:
+            codex_sessions = []
+            codex_session_paths = {}
+    for session in codex_sessions:
+        session_id = session.session_id
+        if not session_id:
             continue
-        # Resolve the file path lazily (only used by grep_pattern filter); this
-        # walks the rollout dir, but it's cached during this single call.
-        path = ""
-        if codex_history is not None:
-            try:
-                p = codex_history.get_session_path_sync(sid)
-                if p is not None:
-                    path = str(p)
-            except Exception:
-                pass
-        if sid in unified:
-            entry = unified[sid]
+        session_path = codex_session_paths.get(session_id)
+        path = str(session_path) if session_path is not None else ""
+        if session_id in unified:
+            entry = unified[session_id]
             if not entry["backend"]:
                 entry["backend"] = "codex-cli"
-            if not entry["preview"] and s.first_user:
-                entry["preview"] = s.first_user
-            if s.cwd and not entry["projectPath"]:
-                entry["projectPath"] = s.cwd
-                entry["project"] = Path(s.cwd).name
+            if not entry["preview"] and session.first_user:
+                entry["preview"] = session.first_user
+            if session.cwd and not entry["projectPath"]:
+                entry["projectPath"] = session.cwd
+                entry["project"] = Path(session.cwd).name
             if path and not entry.get("_codex_path"):
                 entry["_codex_path"] = path
         else:
-            unified[sid] = {
-                "sessionId": sid,
-                "project": Path(s.cwd).name if s.cwd else "",
-                "projectPath": s.cwd,
+            unified[session_id] = {
+                "sessionId": session_id,
+                "project": Path(session.cwd).name if session.cwd else "",
+                "projectPath": session.cwd,
                 "summary": "",
                 "firstPrompt": "",
-                "preview": s.first_user,
+                "preview": session.first_user,
                 "messageCount": 0,
-                "modified_ts": int(s.last_ts) if s.last_ts else 0,
+                "modified_ts": int(session.last_ts) if session.last_ts else 0,
                 "backend": "codex-cli",
                 "model": "",
                 "bot": "",

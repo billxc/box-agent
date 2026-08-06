@@ -25,11 +25,14 @@ logger = logging.getLogger(__name__)
     schema={"query": str, "workspace": str},
 )
 async def sessions_list(args: dict, ctx: ToolContext) -> str:
+    import asyncio
+
     from boxagent.sessions import Storage
     from boxagent.sessions.browser import format_sessions_list
 
     storage = Storage(ctx.local_dir) if ctx.local_dir else None
-    return format_sessions_list(
+    return await asyncio.to_thread(
+        format_sessions_list,
         query=args.get("query", ""),
         storage=storage,
         workspace=args.get("workspace", ""),

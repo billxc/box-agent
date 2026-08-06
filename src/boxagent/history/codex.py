@@ -76,6 +76,12 @@ class CodexAgentHistory:
     def list_sessions_sync(self, project_id: str) -> list[SessionInfo]:
         return self._list_sessions_sync(project_id)
 
+    def list_sessions_with_paths_sync(
+        self, project_id: str,
+    ) -> tuple[list[SessionInfo], dict[str, Path]]:
+        """List sessions and their rollout paths in one directory pass."""
+        return self._list_sessions_with_paths_sync(project_id)
+
     def get_session_path_sync(self, session_id: str) -> Path | None:
         return self._find_rollout_for(session_id)
 
@@ -111,32 +117,40 @@ class CodexAgentHistory:
         return out
 
     def _list_sessions_sync(self, project_id: str) -> list[SessionInfo]:
+        sessions, _session_paths = self._list_sessions_with_paths_sync(project_id)
+        return sessions
+
+    def _list_sessions_with_paths_sync(
+        self, project_id: str,
+    ) -> tuple[list[SessionInfo], dict[str, Path]]:
         if not self._codex_dir.is_dir():
-            return []
+            return [], {}
         target_cwd = self._normalize(project_id) if project_id else None
-        out: list[SessionInfo] = []
+        sessions: list[SessionInfo] = []
+        session_paths: dict[str, Path] = {}
         seen: set[str] = set()
         for path in self._iter_rollouts():
             entry = self._read_listing_entry(path)
             if not entry:
                 continue
-            sid = str(entry.get("session_id") or "")
-            if not sid or sid in seen:
+            session_id = str(entry.get("session_id") or "")
+            if not session_id or session_id in seen:
                 continue
             entry_cwd = str(entry.get("cwd") or "")
             if target_cwd is not None and self._normalize(entry_cwd) != target_cwd:
                 continue
-            seen.add(sid)
-            out.append(SessionInfo(
-                session_id=sid,
+            seen.add(session_id)
+            session_paths[session_id] = path
+            sessions.append(SessionInfo(
+                session_id=session_id,
                 project_id=entry_cwd or project_id,
                 first_user=str(entry.get("preview") or ""),
                 message_count=0,
                 last_ts=float(entry.get("saved_at") or 0),
                 cwd=entry_cwd,
             ))
-        out.sort(key=lambda s: s.last_ts, reverse=True)
-        return out
+        sessions.sort(key=lambda session: session.last_ts, reverse=True)
+        return sessions, session_paths
 
     def _read_messages_sync(
         self, session_id: str, project_id: str,

@@ -169,13 +169,13 @@ session 持久化由 backend 自己负责，BoxAgent 只在 `Storage` 里记 `ch
 
 ## /sessions 与 /resume 的关系
 
-`/sessions` slash 命令（`router/commands/workspace.py`）和 MCP `sessions_list` 工具（`tools/builtin/sessions.py`）都调 `sessions/browser/format_sessions_list()`，输出合并后的统一列表。`_load_all_unified_sessions()` 把三个数据源 merge：
+`/sessions` slash 命令（`router/commands/workspace.py`）和 MCP `sessions_list` 工具（`tools/builtin/sessions.py`）都调 `sessions/browser/format_sessions_list()`，输出合并后的统一列表。磁盘扫描统一经 `asyncio.to_thread` 离开 event loop；`backend:` filter 会在加载前裁掉无关的 native history（例如查 Copilot 时不碰 Codex）。`_load_all_unified_sessions()` 最多合并三个数据源：
 
 1. `history.ClaudeAgentHistory` 读 `~/.claude/projects/`
-2. `history.CodexAgentHistory` 读 `~/.codex/sessions/`
+2. `history.CodexAgentHistory` 单次遍历 `~/.codex/sessions/`，同时建立 session/path 索引
 3. `Storage.list_session_history()` 读 BoxAgent 自己的 `session_history.yaml`
 
-合并键是 `session_id`，BoxAgent 的 yaml 给 Claude/Codex 原生 session **加注解**（backend / model / bot / preview）。
+合并键是 `session_id`，BoxAgent 的 yaml 给 Claude/Codex 原生 session **加注解**（backend / model / bot / preview）。Copilot 当前由 BoxAgent history annotations 提供列表；native Copilot 全量浏览尚未接入统一 loader。
 
 `/resume <id>` 走 `router/commands/session.py:cmd_resume`：写 `pool.set_session_id(chat_id, sid)` + `storage.save_session(...)`。
 
