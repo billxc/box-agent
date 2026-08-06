@@ -98,6 +98,7 @@ class WebHttpServer:
         topology,
         cluster_rpc,
         cluster_routes,
+        routers: dict | None = None,
         message_bus=None,
     ) -> None:
         self.config = config
@@ -106,6 +107,8 @@ class WebHttpServer:
         self.storage = storage
         self.web_channels = web_channels
         self.pools = pools
+        # Gateway 在 bot 启动前启动 Web server，必须保留同一个 live dict。
+        self.routers = routers if routers is not None else {}
         self.topology = topology
         self.cluster_rpc = cluster_rpc
         self.cluster_routes = cluster_routes
@@ -207,6 +210,8 @@ class WebHttpServer:
             Route("/api/sessions", self._handle_web_sessions, methods=["GET"]),
             Route("/api/sessions/rename", self._handle_rename_session, methods=["POST"]),
             Route("/api/session_info", self._handle_web_session_info, methods=["GET"]),
+            Route("/api/session_state", self._handle_web_session_state, methods=["GET"]),
+            Route("/api/session/cancel", self._handle_web_session_cancel, methods=["POST"]),
             Route("/api/version", self._handle_version, methods=["GET"]),
             Route("/api/status", self._handle_status, methods=["GET"]),
             Route("/api/admin/restart", self._handle_admin_restart, methods=["POST"]),
@@ -788,6 +793,69 @@ class WebHttpServer:
             "extra": info.extra,
         }})
 
+    async def _handle_web_session_state(self, request: Request) -> Response:
+        if not self._authorized(request):
+            return self._unauthorized()
+        bot = request.query_params.get("bot", "")
+        chat_id = request.query_params.get("chat_id", "")
+        machine = request.query_params.get("machine", "")
+        if not bot or not chat_id or not machine:
+            return JSONResponse(
+                {"ok": False, "error": "missing bot/chat_id/machine"},
+                status_code=400,
+            )
+        if machine != self.topology.local_machine_id():
+            response = await self.cluster_rpc.dispatch_machine_request(
+                machine, "GET", "/api/session_state", request,
+            )
+            if response is not None:
+                return response
+        router = self.routers.get(bot)
+        if router is None:
+            return JSONResponse(
+                {"ok": False, "error": "bot not running"}, status_code=404,
+            )
+        return JSONResponse({"ok": True, **router.activity_snapshot(chat_id)})
+
+    async def _handle_web_session_cancel(self, request: Request) -> Response:
+        if not self._authorized(request):
+            return self._unauthorized()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"ok": False, "error": "JSON body must be an object"},
+                status_code=400,
+            )
+        bot = body.get("bot")
+        chat_id = body.get("chat_id")
+        machine = body.get("machine")
+        selectors = (bot, chat_id, machine)
+        if not all(isinstance(selector, str) and selector.strip() for selector in selectors):
+            return JSONResponse(
+                {"ok": False, "error": "invalid bot/chat_id/machine"},
+                status_code=400,
+            )
+        if machine != self.topology.local_machine_id():
+            response = await self.cluster_rpc.dispatch_machine_request(
+                machine, "POST", "/api/session/cancel", request, body=body,
+            )
+            if response is not None:
+                return response
+        router = self.routers.get(bot)
+        if router is None:
+            return JSONResponse(
+                {"ok": False, "error": "bot not running"}, status_code=404,
+            )
+        cancelled = await router.cancel_chat(chat_id)
+        return JSONResponse({
+            "ok": True,
+            "cancelled": cancelled,
+            **router.activity_snapshot(chat_id),
+        })
+
     async def _handle_web_send(self, request: Request) -> Response:
         if not self._authorized(request):
             return self._unauthorized()
@@ -962,16 +1030,19 @@ class WebHttpServer:
         # topic -> Subscription，使重复订阅幂等、取消订阅能找到它。
         subscriptions: dict[str, object] = {}
 
-        def subscribe(machine: str, bot: str, chat_id: str) -> None:
+        async def subscribe(machine: str, bot: str, chat_id: str) -> None:
             if not machine or not bot or not chat_id:
                 return
             topic = self._resolve_chat_topic(machine, bot, chat_id)
-            if topic is None or topic in subscriptions:
+            if topic is None:
                 return
             tag = {"machine": machine, "bot": bot, "chat_id": chat_id}
-            subscriptions[topic] = self.message_bus.subscribe(
-                topic, TaggedQueueSubscriber(queue, tag, topic)
-            )
+            if topic not in subscriptions:
+                subscriptions[topic] = self.message_bus.subscribe(
+                    topic, TaggedQueueSubscriber(queue, tag, topic)
+                )
+            # ack 与事件共用一条 FIFO，且只在订阅安装后入队。
+            await queue.put({"type": "subscribed", **tag})
 
         def unsubscribe(machine: str, bot: str, chat_id: str) -> None:
             topic = self._resolve_chat_topic(machine, bot, chat_id)
@@ -1000,7 +1071,7 @@ class WebHttpServer:
                 bot = str(frame.get("bot") or "")
                 chat_id = str(frame.get("chat_id") or "")
                 if kind == "subscribe":
-                    subscribe(machine, bot, chat_id)
+                    await subscribe(machine, bot, chat_id)
                 elif kind == "unsubscribe":
                     unsubscribe(machine, bot, chat_id)
                 # 未知帧忽略

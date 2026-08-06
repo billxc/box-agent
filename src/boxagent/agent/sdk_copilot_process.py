@@ -82,8 +82,16 @@ async def _acquire_shared_client() -> CopilotClient:
     global _SHARED_CLIENT, _SHARED_REFCOUNT
     async with _shared_lock():
         if _SHARED_CLIENT is None:
-            _SHARED_CLIENT = CopilotClient()
-            await _SHARED_CLIENT.start()
+            provisional_client = CopilotClient()
+            try:
+                await provisional_client.start()
+            except BaseException:
+                try:
+                    await provisional_client.stop()
+                except BaseException:
+                    logger.exception("Provisional CopilotClient cleanup failed")
+                raise
+            _SHARED_CLIENT = provisional_client
             logger.info("Started shared CopilotClient (refcount=1)")
         _SHARED_REFCOUNT += 1
         return _SHARED_CLIENT
@@ -129,6 +137,9 @@ class AgentSDKCopilot(AgentBackend):
 
     # Per-turn state — reset at start of send.
     _turn_complete: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _turn_cancellation: asyncio.Event | None = field(default=None, init=False, repr=False)
+    _active_turn_finished: asyncio.Event | None = field(default=None, init=False, repr=False)
+    _active_turn_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _active_callback: AgentCallback | None = field(default=None, init=False, repr=False)
     _tool_inputs: dict[str, dict] = field(default_factory=dict, init=False, repr=False)
     _tool_names: dict[str, str] = field(default_factory=dict, init=False, repr=False)
@@ -145,7 +156,10 @@ class AgentSDKCopilot(AgentBackend):
         self._started = True
 
     async def stop(self) -> None:
+        turn_finished = self._active_turn_finished
         await self.cancel()
+        if turn_finished is not None:
+            await turn_finished.wait()
         if self._session is not None:
             try:
                 await self._session.disconnect()
@@ -169,28 +183,12 @@ class AgentSDKCopilot(AgentBackend):
         append_system_prompt: str = "",
         env: "AgentEnv | None" = None,
     ) -> None:
-        await self._ensure_started()
-        # Copilot SDK only accepts ``system_message`` at create_session time
-        # (no per-turn override). The first turn's append_system_prompt
-        # therefore sticks for the whole session — to refresh it the caller
-        # must reset_session() (or do anything that drops the session, e.g.
-        # /new, /compact, /backend). Static parts of BoxAgent context (bot
-        # name, workspace, BOXAGENT.md, peer list) match this lifecycle
-        # well; dynamic parts (time, running_tasks) drift across turns.
-        await self._ensure_session(
-            model=model or self.model,
-            append_system_prompt=append_system_prompt,
-            chat_id=chat_id,
-            env=env,
-        )
-
-        # Allow per-turn model override even after session start.
-        if model and model != self.model:
-            try:
-                self._session.set_model(model)  # type: ignore[union-attr]
-            except Exception as e:
-                logger.warning("Copilot set_model(%s) failed: %s", model, e)
-
+        turn_cancellation = asyncio.Event()
+        turn_finished = asyncio.Event()
+        turn_task = asyncio.current_task()
+        self._turn_cancellation = turn_cancellation
+        self._active_turn_finished = turn_finished
+        self._active_turn_task = turn_task
         self.state = "busy"
         self._idle_event.clear()
         self._turn_complete.clear()
@@ -200,8 +198,38 @@ class AgentSDKCopilot(AgentBackend):
         self.record_received_stream = False
         self.last_turn_failed = False
         self.last_turn_error = ""
+        had_session = self._session is not None
 
         try:
+            await self._ensure_started()
+            if turn_cancellation.is_set():
+                return
+
+            # Copilot SDK only accepts ``system_message`` at create_session time
+            # (no per-turn override). The first turn's append_system_prompt
+            # therefore sticks for the whole session — to refresh it the caller
+            # must reset_session() (or do anything that drops the session, e.g.
+            # /new, /compact, /backend). Static parts of BoxAgent context (bot
+            # name, workspace, BOXAGENT.md, peer list) match this lifecycle
+            # well; dynamic parts (time, running_tasks) drift across turns.
+            await self._ensure_session(
+                model=model or self.model,
+                append_system_prompt=append_system_prompt,
+                chat_id=chat_id,
+                env=env,
+            )
+            if turn_cancellation.is_set():
+                if not had_session:
+                    await self._discard_session()
+                return
+
+            # Allow per-turn model override even after session start.
+            if model and model != self.model:
+                try:
+                    self._session.set_model(model)  # type: ignore[union-attr]
+                except Exception as e:
+                    logger.warning("Copilot set_model(%s) failed: %s", model, e)
+
             await self._session.send(message)  # type: ignore[union-attr]
             await self._turn_complete.wait()
         except asyncio.CancelledError:
@@ -222,20 +250,46 @@ class AgentSDKCopilot(AgentBackend):
             self._active_callback = None
             self.state = "idle"
             self._idle_event.set()
+            turn_finished.set()
+            if self._turn_cancellation is turn_cancellation:
+                self._turn_cancellation = None
+            if self._active_turn_finished is turn_finished:
+                self._active_turn_finished = None
+            if self._active_turn_task is turn_task:
+                self._active_turn_task = None
 
     async def cancel(self) -> None:
-        if self._session is not None:
+        turn_cancellation = self._turn_cancellation
+        turn_task = self._active_turn_task
+        if turn_cancellation is not None:
+            turn_cancellation.set()
+
+        # preflight 尚无可 abort 的 session；取消 turn task 后立即返回。
+        # send() 会持有 ownership，直到事务性 startup cleanup 完成。
+        if (
+            self._session is None
+            and turn_task is not None
+            and turn_task is not asyncio.current_task()
+            and not turn_task.done()
+        ):
+            turn_task.cancel()
+        elif self._session is not None:
             try:
                 await self._session.abort()
             except Exception as e:
                 logger.warning("CopilotSession.abort failed: %s", e)
-        # Unblock any in-flight send waiting on turn completion.
+
+        # 唤醒正在等待 SDK idle event 的 send。
         self._turn_complete.set()
-        self.state = "idle"
-        self._idle_event.set()
+        if turn_task is None:
+            self.state = "idle"
+            self._idle_event.set()
 
     async def reset_session(self) -> None:
+        turn_finished = self._active_turn_finished
         await self.cancel()
+        if turn_finished is not None:
+            await turn_finished.wait()
         if self._session is not None:
             try:
                 await self._session.disconnect()
@@ -282,6 +336,17 @@ class AgentSDKCopilot(AgentBackend):
             await fork.stop()
 
     # ── Internal ──
+
+    async def _discard_session(self) -> None:
+        session = self._session
+        self._session = None
+        self.session_id = None
+        if session is None:
+            return
+        try:
+            await session.disconnect()
+        except Exception as e:
+            logger.warning("CopilotSession.disconnect after cancel failed: %s", e)
 
     async def _ensure_started(self) -> None:
         if self._client is not None:

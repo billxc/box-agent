@@ -59,7 +59,7 @@
       ws.onopen = () => {
         reconnectDelay = 1000;
         app.setConn && app.setConn("online");
-        // （重）连后重新声明订阅；服务端跨 socket 不保存状态。
+        // （重）连后重新声明订阅；服务端确认安装后再补状态快照。
         resubscribeAll();
       };
       ws.onmessage = (e) => {
@@ -67,12 +67,20 @@
         try { frame = JSON.parse(e.data); } catch { return; }
         const key = tagKey(frame.machine, frame.bot, frame.chat_id);
         const handler = handlers.get(key);
-        if (handler && frame.event) handler(frame.event);
+        if (!handler) return;
+        if (frame.type === "subscribed") {
+          if (typeof app.onMultiplexSubscribed === "function") {
+            app.onMultiplexSubscribed(frame.machine, frame.bot, frame.chat_id);
+          }
+          return;
+        }
+        if (frame.event) handler(frame.event);
       };
       ws.onclose = () => {
         socket = null;
         if (closedByUs) return;
         app.setConn && app.setConn("offline");
+        if (typeof app.onMultiplexOffline === "function") app.onMultiplexOffline();
         scheduleReconnect();
       };
       ws.onerror = () => {

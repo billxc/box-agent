@@ -49,6 +49,31 @@ test("subscribe opens one socket and sends a subscribe frame on open", () => {
   assert.deepEqual(app._calls.at(-1), ["setConn", "online"]);
 });
 
+test("subscription acknowledgement starts snapshot only after subscribe", () => {
+  const app = makeApp();
+  const acknowledgements = [];
+  app.onMultiplexSubscribed = (...selector) => acknowledgements.push(selector);
+  app.multiplex.subscribe("m", "b", "c", () => {});
+  sock().open();
+  assert.deepEqual(acknowledgements, [], "socket open alone is not authoritative");
+
+  sock().deliver({ type: "subscribed", machine: "m", bot: "b", chat_id: "c" });
+  assert.deepEqual(acknowledgements, [["m", "b", "c"]]);
+});
+
+
+test("unknown and stale acknowledgement frames are ignored", () => {
+  const app = makeApp();
+  const acknowledgements = [];
+  app.onMultiplexSubscribed = (...selector) => acknowledgements.push(selector);
+  app.multiplex.subscribe("m", "b", "c", () => {});
+  sock().open();
+
+  sock().deliver({ type: "future_protocol_frame", machine: "m", bot: "b", chat_id: "c" });
+  sock().deliver({ type: "subscribed", machine: "m", bot: "b", chat_id: "other" });
+  assert.deepEqual(acknowledgements, []);
+});
+
 test("many chats ride ONE socket (connection count stays 1)", () => {
   const app = makeApp();
   app.multiplex.subscribe("m", "b", "c1", () => {});
@@ -104,15 +129,21 @@ test("subscribe frames are buffered until the socket opens", () => {
   assert.deepEqual(sock().sent, [{ type: "subscribe", machine: "m", bot: "b", chat_id: "c1" }]);
 });
 
-test("on drop it reconnects and re-declares interest", async () => {
+test("on drop it reconnects, re-subscribes, then acknowledges", async () => {
   const app = makeApp();
+  const acknowledgements = [];
+  let offlineNotifications = 0;
+  app.onMultiplexSubscribed = (...selector) => acknowledgements.push(selector);
+  app.onMultiplexOffline = () => { offlineNotifications += 1; };
   app.multiplex.subscribe("m", "b", "c1", () => {});
   sock().open();
+  sock().deliver({ type: "subscribed", machine: "m", bot: "b", chat_id: "c1" });
   const first = sock();
   first.drop(); // server/network drop (not closedByUs)
   assert.deepEqual(app._calls.at(-1), ["setConn", "offline"]);
+  assert.equal(offlineNotifications, 1);
   // reconnect is scheduled with a 1s backoff; wait for it.
-  await new Promise((r) => setTimeout(r, 1100));
+  await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(FakeSocket.instances.length, 2, "a new socket was opened");
   sock().open();
   assert.deepEqual(
@@ -120,6 +151,9 @@ test("on drop it reconnects and re-declares interest", async () => {
     [{ type: "subscribe", machine: "m", bot: "b", chat_id: "c1" }],
     "still-open chat re-subscribed after reconnect",
   );
+  assert.equal(acknowledgements.length, 1, "reconnect open does not refresh early");
+  sock().deliver({ type: "subscribed", machine: "m", bot: "b", chat_id: "c1" });
+  assert.equal(acknowledgements.length, 2, "reconnect ack starts a fresh snapshot");
 });
 
 test("close() tears down and does not reconnect", async () => {

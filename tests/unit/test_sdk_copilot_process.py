@@ -1,5 +1,7 @@
 """Smoke tests for AgentSDKCopilot backend."""
 
+import asyncio
+
 import pytest
 
 from boxagent.agent.protocol import AgentBackend
@@ -36,6 +38,229 @@ class TestAgentSDKCopilot:
         # Should not raise even without an active session.
         await backend.cancel()
         assert backend.state == "idle"
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_client_startup_prevents_send_and_allows_next_turn(
+        self, monkeypatch,
+    ):
+        import boxagent.agent.sdk_copilot_process as module
+
+        startup_started = asyncio.Event()
+        release_startup = asyncio.Event()
+        backend = module.AgentSDKCopilot(workspace="/tmp", bot_name="t")
+
+        class Session:
+            session_id = "session-1"
+
+            def __init__(self):
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+                backend._turn_complete.set()
+
+            async def abort(self):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        session = Session()
+
+        class Client:
+            async def create_session(self, **options):
+                return session
+
+        client = Client()
+
+        async def delayed_acquire():
+            startup_started.set()
+            await release_startup.wait()
+            return client
+
+        monkeypatch.setattr(module, "_acquire_shared_client", delayed_acquire)
+        backend.start()
+        first_turn = asyncio.create_task(backend.send("first", module._deny_all))
+        await asyncio.wait_for(startup_started.wait(), timeout=1)
+        cancellation = asyncio.create_task(backend.cancel())
+        await asyncio.sleep(0)
+        release_startup.set()
+        await asyncio.wait_for(cancellation, timeout=1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first_turn, timeout=1)
+
+        assert session.messages == []
+        await backend.send("second", module._deny_all)
+        assert session.messages == ["second"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_returns_while_client_startup_cleanup_finishes_later(
+        self, monkeypatch,
+    ):
+        import boxagent.agent.sdk_copilot_process as module
+
+        startup_started = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        constructed_clients = []
+        sent_messages: list[str] = []
+
+        class Session:
+            session_id = "future-session"
+
+            async def send(self, message):
+                sent_messages.append(message)
+                backend._turn_complete.set()
+
+            async def abort(self):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class Client:
+            def __init__(self):
+                self.number = len(constructed_clients) + 1
+                constructed_clients.append(self)
+
+            async def start(self):
+                if self.number == 1:
+                    startup_started.set()
+                    await asyncio.Event().wait()
+
+            async def stop(self):
+                if self.number == 1:
+                    cleanup_started.set()
+                    await release_cleanup.wait()
+
+            async def create_session(self, **options):
+                return Session()
+
+        module._SHARED_CLIENT = None
+        module._SHARED_REFCOUNT = 0
+        module._SHARED_LOCK = None
+        monkeypatch.setattr(module, "CopilotClient", Client)
+        from boxagent.router import Router
+        from boxagent.sessions import SessionPool
+        from boxagent.testing.mocks import MockChannel
+        from boxagent.transports.base import IncomingMessage
+
+        backend = module.AgentSDKCopilot(workspace="/tmp", bot_name="t")
+        backend.start()
+        pool = SessionPool(size=1, bot_name="t")
+        pool.start(lambda: backend)
+        channel = MockChannel()
+        router = Router(
+            backend=backend,
+            channel=channel,
+            allowed_users=[],
+            pool=pool,
+            bot_name="t",
+        )
+        router._channels["web"] = channel
+
+        def message(text: str) -> IncomingMessage:
+            return IncomingMessage(
+                channel="web",
+                chat_id="chat-1",
+                user_id="web",
+                text=text,
+                trusted=True,
+            )
+
+        first_turn = asyncio.create_task(router.handle_message(message("first")))
+        await asyncio.wait_for(startup_started.wait(), timeout=1)
+        cancel_task = asyncio.create_task(router.cancel_chat("chat-1"))
+        completed, pending_tasks = await asyncio.wait({cancel_task}, timeout=0.05)
+        assert pending_tasks in ({cancel_task}, set())
+        returned_promptly = cancel_task in completed
+        if not returned_promptly:
+            first_turn.cancel()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+
+        assert not first_turn.done()
+        assert pool.get_active("chat-1") is backend
+        assert sent_messages == []
+        release_cleanup.set()
+        await asyncio.wait_for(first_turn, timeout=1)
+        await asyncio.wait_for(cancel_task, timeout=1)
+        assert returned_promptly
+
+        assert pool.get_active("chat-1") is None
+        assert backend.state == "idle"
+        assert backend._active_turn_finished is None
+        assert module._SHARED_CLIENT is None
+        assert module._SHARED_REFCOUNT == 0
+
+        await asyncio.wait_for(router.handle_message(message("second")), timeout=1)
+        assert len(constructed_clients) == 2
+        assert sent_messages == ["second"]
+        await backend.stop()
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_session_startup_prevents_session_before_next_turn(
+        self, monkeypatch,
+    ):
+        import boxagent.agent.sdk_copilot_process as module
+
+        session_startup_started = asyncio.Event()
+        release_session_startup = asyncio.Event()
+        backend = module.AgentSDKCopilot(workspace="/tmp", bot_name="t")
+
+        class Session:
+            def __init__(self, session_id):
+                self.session_id = session_id
+                self.messages = []
+                self.disconnect_count = 0
+
+            async def send(self, message):
+                self.messages.append(message)
+                backend._turn_complete.set()
+
+            async def abort(self):
+                return None
+
+            async def disconnect(self):
+                self.disconnect_count += 1
+
+        cancelled_session = Session("cancelled-session")
+        next_session = Session("next-session")
+
+        class Client:
+            def __init__(self):
+                self.create_count = 0
+
+            async def create_session(self, **options):
+                self.create_count += 1
+                if self.create_count == 1:
+                    session_startup_started.set()
+                    await release_session_startup.wait()
+                    return cancelled_session
+                return next_session
+
+        client = Client()
+
+        async def acquire():
+            return client
+
+        monkeypatch.setattr(module, "_acquire_shared_client", acquire)
+        backend.start()
+        first_turn = asyncio.create_task(backend.send("first", module._deny_all))
+        await asyncio.wait_for(session_startup_started.wait(), timeout=1)
+        cancellation = asyncio.create_task(backend.cancel())
+        await asyncio.sleep(0)
+        release_session_startup.set()
+        await asyncio.wait_for(cancellation, timeout=1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first_turn, timeout=1)
+
+        assert cancelled_session.messages == []
+        assert cancelled_session.disconnect_count == 0
+        assert backend._session is None
+
+        await backend.send("second", module._deny_all)
+        assert next_session.messages == ["second"]
+        assert backend.session_id == "next-session"
 
     @pytest.mark.asyncio
     async def test_reset_session_clears_id(self):
@@ -123,6 +348,81 @@ class TestSharedClient:
             assert mod._SHARED_REFCOUNT == 0
             assert mod._SHARED_CLIENT is None
             fake_client.stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_startup_exception_does_not_publish_provisional_client(self, monkeypatch):
+        import boxagent.agent.sdk_copilot_process as module
+
+        constructed_clients = []
+
+        class Client:
+            def __init__(self):
+                self.start_count = 0
+                self.stop_count = 0
+                constructed_clients.append(self)
+
+            async def start(self):
+                self.start_count += 1
+                if len(constructed_clients) == 1:
+                    raise RuntimeError("startup failed")
+
+            async def stop(self):
+                self.stop_count += 1
+
+        monkeypatch.setattr(module, "CopilotClient", Client)
+
+        with pytest.raises(RuntimeError, match="startup failed"):
+            await module._acquire_shared_client()
+
+        assert module._SHARED_CLIENT is None
+        assert module._SHARED_REFCOUNT == 0
+        assert constructed_clients[0].stop_count == 1
+
+        acquired_client = await module._acquire_shared_client()
+        assert acquired_client is constructed_clients[1]
+        assert acquired_client.start_count == 1
+        assert module._SHARED_REFCOUNT == 1
+        await module._release_shared_client()
+
+    @pytest.mark.asyncio
+    async def test_startup_cancellation_does_not_publish_provisional_client(self, monkeypatch):
+        import boxagent.agent.sdk_copilot_process as module
+
+        startup_started = asyncio.Event()
+        constructed_clients = []
+
+        class Client:
+            def __init__(self):
+                self.start_count = 0
+                self.stop_count = 0
+                constructed_clients.append(self)
+
+            async def start(self):
+                self.start_count += 1
+                if len(constructed_clients) == 1:
+                    startup_started.set()
+                    await asyncio.Event().wait()
+
+            async def stop(self):
+                self.stop_count += 1
+
+        monkeypatch.setattr(module, "CopilotClient", Client)
+
+        acquire_task = asyncio.create_task(module._acquire_shared_client())
+        await asyncio.wait_for(startup_started.wait(), timeout=1)
+        acquire_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await acquire_task
+
+        assert module._SHARED_CLIENT is None
+        assert module._SHARED_REFCOUNT == 0
+        assert constructed_clients[0].stop_count == 1
+
+        acquired_client = await module._acquire_shared_client()
+        assert acquired_client is constructed_clients[1]
+        assert acquired_client.start_count == 1
+        assert module._SHARED_REFCOUNT == 1
+        await module._release_shared_client()
 
     @pytest.mark.asyncio
     async def test_multiple_acquire_share_one_client(self):

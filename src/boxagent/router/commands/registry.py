@@ -46,11 +46,13 @@ class CommandCategory(Enum):
 class CommandSpec:
     """One registered command. ``help`` is the one-line description shown
     by ``/help``; empty means the command is hidden from the listing.
-    ``category`` decides which section the command lives under."""
+    ``category`` controls the section; ``session_exclusive`` serializes
+    session/backend binding mutations with the active turn."""
     name: str
     handler: CommandFn
     help: str = ""
     category: CommandCategory | None = None
+    session_exclusive: bool = False
 
 
 COMMAND_REGISTRY: dict[str, CommandSpec] = {}
@@ -61,6 +63,7 @@ def command(
     *,
     help: str = "",
     category: CommandCategory | None = None,
+    session_exclusive: bool = False,
 ) -> Callable[[CommandFn], CommandFn]:
     """Register ``handler`` as the handler for slash command ``name``.
 
@@ -78,7 +81,11 @@ def command(
                 f"command {name!r} already registered to {COMMAND_REGISTRY[name].handler.__name__}"
             )
         COMMAND_REGISTRY[name] = CommandSpec(
-            name=name, handler=handler, help=help, category=category,
+            name=name,
+            handler=handler,
+            help=help,
+            category=category,
+            session_exclusive=session_exclusive,
         )
         return handler
     return decorator

@@ -150,6 +150,20 @@ class TestShowTyping:
         assert ev["type"] == "typing"
 
 
+class TestSessionState:
+    async def test_publish_session_state_uses_chat_bus_topic(self, channel):
+        queue, _subscription = _observe(channel, "c1")
+        channel.publish_session_state("c1", {
+            "state": "pending",
+            "queued_messages": ["first", "second"],
+        })
+
+        event = await asyncio.wait_for(queue.get(), timeout=0.5)
+        assert event["type"] == "session_state"
+        assert event["state"] == "pending"
+        assert event["queued_messages"] == ["first", "second"]
+
+
 class TestStop:
     async def test_stop_is_clean_and_clears_buffers(self, channel):
         _q, _s = _observe(channel, "c1")

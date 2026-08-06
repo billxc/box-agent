@@ -118,6 +118,9 @@ class WebChannel(Channel):
     async def show_typing(self, chat_id: str) -> None:
         self._publish(chat_id, {"type": "typing"})
 
+    def publish_session_state(self, chat_id: str, snapshot: dict[str, object]) -> None:
+        self._publish(chat_id, {"type": "session_state", **snapshot})
+
     # ── Polymorphic tool-call rendering ──
     # ChannelCallback delegates here; WebChannel publishes structured events
     # consumed by the frontend's renderToolCall / renderToolResult.

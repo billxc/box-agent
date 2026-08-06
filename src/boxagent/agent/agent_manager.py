@@ -241,6 +241,7 @@ class AgentManager:
         if bot_config.web_enabled:
             web_channel = WebChannel(bot_name=name, machine_id=self.machine_id, message_bus=self.message_bus)
             web_channel.on_message = router.handle_message
+            router.on_activity_change = web_channel.publish_session_state
             self.web_channels[name] = web_channel
             router._channels["web"] = web_channel
             logger.info("Bot '%s' web channel enabled", name)
@@ -363,6 +364,7 @@ class AgentManager:
 
         web_channel = WebChannel(bot_name=name, machine_id=self.machine_id, message_bus=self.message_bus)
         web_channel.on_message = router.handle_message
+        router.on_activity_change = web_channel.publish_session_state
         self.web_channels[name] = web_channel
         router._channels["web"] = web_channel
 

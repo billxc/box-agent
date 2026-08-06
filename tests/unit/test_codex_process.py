@@ -266,6 +266,37 @@ async def test_cancel_terminates_process(process_factory):
     assert backend.state == "idle"
 
 
+@pytest.mark.asyncio
+async def test_cancel_during_spawn_prevents_turn_output(callback, process_factory):
+    """A STOP acknowledged before _process assignment must suppress the turn."""
+    spawn_started = asyncio.Event()
+    release_spawn = asyncio.Event()
+    process = FakeProcess(make_jsonl(agent_message_event("late output after STOP")))
+
+    async def delayed_spawn(*arguments, **options):
+        spawn_started.set()
+        await release_spawn.wait()
+        return process
+
+    with patch("asyncio.create_subprocess_exec", side_effect=delayed_spawn):
+        backend = process_factory()
+        send_task = asyncio.create_task(backend.send("stop me", callback))
+        await asyncio.wait_for(spawn_started.wait(), timeout=1)
+
+        cancel_task = asyncio.create_task(backend.cancel())
+        await asyncio.sleep(0)
+        release_spawn.set()
+        await asyncio.wait_for(cancel_task, timeout=1)
+        await asyncio.wait_for(send_task, timeout=1)
+        await backend.stop()
+
+    callback.on_stream.assert_not_awaited()
+    callback.on_tool_call.assert_not_awaited()
+    callback.on_tool_update.assert_not_awaited()
+    assert process._terminated or process._killed
+    assert backend.state == "dead"
+
+
 # --- Stdin pipe mode (codex exec -) ---
 
 
@@ -352,3 +383,74 @@ async def test_model_override(callback, process_factory):
     # Per-turn override should win
     model_idx = args.index("--model")
     assert args[model_idx + 1] == "gpt-5.4-mini"
+
+
+@pytest.mark.asyncio
+async def test_stop_completes_all_enqueued_turns_and_rejects_future_sends(
+    process_factory,
+):
+    from boxagent.router.callback import TextCollector
+
+    spawn_started = asyncio.Event()
+    release_spawn = asyncio.Event()
+
+    async def delayed_spawn(*arguments, **options):
+        spawn_started.set()
+        await release_spawn.wait()
+        return FakeProcess(b"")
+
+    with patch("asyncio.create_subprocess_exec", side_effect=delayed_spawn):
+        backend = process_factory()
+        send_tasks = [
+            asyncio.create_task(backend.send(f"turn {index}", TextCollector()))
+            for index in range(3)
+        ]
+        await asyncio.wait_for(spawn_started.wait(), timeout=1)
+        stop_task = asyncio.create_task(backend.stop())
+        await asyncio.sleep(0)
+        release_spawn.set()
+        await asyncio.wait_for(stop_task, timeout=1)
+        await asyncio.wait_for(asyncio.gather(*send_tasks), timeout=1)
+
+    assert backend.state == "dead"
+    assert backend._pending_turns == []
+    assert backend._active_turn is None
+    assert backend._queue.empty()
+    with pytest.raises(RuntimeError, match="dead"):
+        await asyncio.wait_for(
+            backend.send("too late", TextCollector()), timeout=0.1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_error_callback_failure_does_not_stop_serial_worker(
+    process_factory, caplog,
+):
+    from boxagent.router.callback import TextCollector
+
+    class FailingErrorCallback(TextCollector):
+        async def on_error(self, error: str):
+            raise RuntimeError("callback failed")
+
+    failed_process = FakeProcess(b"", returncode=1)
+    failed_process.stderr.read = AsyncMock(return_value=b"backend diagnostic")
+    successful_process = FakeProcess(make_jsonl(agent_message_event("second completed")))
+
+    with patch(
+        "asyncio.create_subprocess_exec",
+        side_effect=[failed_process, successful_process],
+    ):
+        backend = process_factory()
+        await asyncio.wait_for(
+            backend.send("first", FailingErrorCallback()), timeout=1,
+        )
+        assert backend.last_turn_failed is True
+        assert "backend diagnostic" in backend.last_turn_error
+
+        second_callback = TextCollector()
+        await asyncio.wait_for(backend.send("second", second_callback), timeout=1)
+        await backend.stop()
+
+    assert second_callback.text == "second completed"
+    assert backend._queue_task is None or backend._queue_task.done()
+    assert "Error callback delivery failed" in caplog.text

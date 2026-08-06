@@ -39,6 +39,7 @@
 | `GET /` | Web UI 页面 |
 | `GET /api/bots` · `GET /api/machines` | bot 列表 / cluster 机器拓扑 |
 | `GET /api/sessions` · `POST /api/sessions/rename` · `GET /api/session_info` | 会话列表 / 改名 / 详情 |
+| `GET /api/session_state` · `POST /api/session/cancel` | Router 权威的 chat 运行状态 / 只中断当前 turn（本机与跨机一致；cancel body 要求 object + 非空 string selectors） |
 | `GET /api/version` | 版本（cluster fast-fail 握手也用它） |
 | `POST /api/admin/restart` · `POST /api/admin/cluster_restart` | 重启本机 / 全网 |
 | `GET /api/history` · `POST /api/send` · `GET /api/stream` · `WS /api/multiplex` | 历史 / 发消息 / SSE 流 / WebSocket 多路复用 |
@@ -55,7 +56,9 @@
 
 - 四个页面：`index.html`（Chat）/ `events.html` / `logs.html` / `schedules.html`，统一 top-left 导航。
 - 逻辑：`app.js`（主入口）、`chat-controller.js`（SSE 流控制）、`multiplex.js`（WS 多路复用）、`session-data.js`、`sidebar-resize.js`、`events.js` / `logs.js` / `schedules.js`、`theme.js`。
-- Web components（`components/`）：`chat-log` / `chat-message` / `tool-card` / `machines-panel` / `recents-panel` / `sessions-panel` / `session-picker` / `session-info` / `recap-banner`。
+- Web components（`components/`）：`chat-log` / `chat-message` / `tool-card` / `machines-panel` / `recents-panel` / `sessions-panel` / `session-picker` / `session-info` / `session-activity` / `recap-banner`。
+- `<session-activity>` 成功拿到权威状态时用状态点显示 `IDLE/WORKING/STOPPED`（协议里的 `pending` 展示为 `WORKING`），WORKING 才给 STOP，并按顺序用 `textContent` 渲染完整 queued 正文；切换、失败或断线时改显 `LOADING/UNKNOWN/OFFLINE`（presentation-only，不是 server runtime state），禁用 STOP 并可 retry/reconnect。独立 `stop-in-flight` 位与 authoritative state 正交：STOP request settle 前，即使 queued follow-up 推来新的 PENDING event，也不会重启 STOP 或触发第二个 callback。STOP/RETRY 最小 touch target 44px。
+- multiplex `subscribe` 有带 `(machine, bot, chat_id)` 的 `subscribed` ack，服务端只在 MessageBus subscription 安装后发送。初始/重连 snapshot 从 ack 才开始；后续 `session_state` event 以及 STOP response 的 success / non-OK / rejected completion 全部经 selection/request/event version guard，non-OK 在读取 error text 前后各复验一次，stale failure 静默，旧结果不能覆盖新 chat/新事件，`cancelled:false` 会明确提示。
 - **主题系统**：shape × palette 两轴（brutalist/phosphor/ink/soft/… × amber/matrix/synthwave/nord/gruvbox/mono/…）。CSS 拆 `style.css` + `events.css` + `*.themes.css`。
 - **前端有自动测试**：`static/test/*.test.js`，用 `node --test` + 自写 DOM stub（无 jsdom）。Python 侧 `tests/unit/test_web_frontend.py` / `test_web_static_assets.py` 守着。
 

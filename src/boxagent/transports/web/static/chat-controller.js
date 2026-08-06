@@ -19,6 +19,9 @@
 
   function ChatController(app) {
     const state = app.state;
+    const authoritativeActivityStates = new Set(["idle", "pending", "stopped"]);
+    state.activityRequestGeneration = state.activityRequestGeneration || 0;
+    state.activityEventVersion = state.activityEventVersion || 0;
 
     // ── 消息区代理（所有显示都在 <chat-log>）──
     function scrollDown() { app.chatLog.scrollToBottom(); }
@@ -89,6 +92,106 @@
       }
     }
 
+    function isCurrentChat(machine, bot, chatId) {
+      return state.botMachine === machine && state.bot === bot && state.chatId === chatId;
+    }
+
+    function activityRequestIsCurrent(machine, bot, chatId, requestGeneration, eventVersion) {
+      return requestGeneration === state.activityRequestGeneration
+        && eventVersion === state.activityEventVersion
+        && isCurrentChat(machine, bot, chatId);
+    }
+
+    async function refreshActivity() {
+      const machine = state.botMachine;
+      const bot = state.bot;
+      const chatId = state.chatId;
+      if (!machine || !bot || !chatId) return;
+      const requestGeneration = ++state.activityRequestGeneration;
+      const eventVersion = state.activityEventVersion;
+      app.activityEl.setActivity({ state: "loading", queued_messages: [] });
+      try {
+        const response = await app.api(
+          `session_state?bot=${encodeURIComponent(bot)}` +
+          `&machine=${encodeURIComponent(machine)}` +
+          `&chat_id=${encodeURIComponent(chatId)}`
+        );
+        if (!response.ok) {
+          if (!activityRequestIsCurrent(
+            machine, bot, chatId, requestGeneration, eventVersion
+          )) return;
+          const presentationState = [502, 503, 504].includes(response.status)
+            ? "offline" : "unknown";
+          app.activityEl.setActivity({ state: presentationState, queued_messages: [] });
+          return;
+        }
+        const activity = await response.json();
+        // 旧选择或请求期间收到的新事件都比 snapshot 新。
+        if (!activityRequestIsCurrent(
+          machine, bot, chatId, requestGeneration, eventVersion
+        )) return;
+        app.activityEl.setActivity(activity);
+      } catch (error) {
+        if (activityRequestIsCurrent(
+          machine, bot, chatId, requestGeneration, eventVersion
+        )) {
+          app.activityEl.setActivity({ state: "offline", queued_messages: [] });
+        }
+        console.warn("session activity load failed", error);
+      }
+    }
+
+    async function stopCurrentTurn() {
+      const machine = state.botMachine;
+      const bot = state.bot;
+      const chatId = state.chatId;
+      if (!machine || !bot || !chatId) return;
+      const requestGeneration = state.activityRequestGeneration;
+      const eventVersion = state.activityEventVersion;
+      try {
+        const response = await app.api("session/cancel", {
+          method: "POST",
+          body: JSON.stringify({ machine, bot, chat_id: chatId }),
+        });
+        if (!response.ok) {
+          if (!activityRequestIsCurrent(
+            machine, bot, chatId, requestGeneration, eventVersion
+          )) return;
+          const errorText = await response.text();
+          if (!activityRequestIsCurrent(
+            machine, bot, chatId, requestGeneration, eventVersion
+          )) return;
+          addMessage("assistant", `_Stop failed (${response.status}): ${errorText}_`);
+          return;
+        }
+        const activity = await response.json();
+        if (!activityRequestIsCurrent(
+          machine, bot, chatId, requestGeneration, eventVersion
+        )) return;
+        if (
+          typeof activity.cancelled !== "boolean"
+          || !authoritativeActivityStates.has(activity.state)
+        ) {
+          addMessage("assistant", "_Stop failed: invalid server response_");
+          return;
+        }
+        app.activityEl.setActivity({
+          state: activity.state,
+          queued_messages: Array.isArray(activity.queued_messages)
+            ? activity.queued_messages : [],
+        });
+        if (!activity.cancelled) {
+          addMessage("assistant", "_No active turn to stop._");
+        }
+      } catch (error) {
+        if (activityRequestIsCurrent(
+          machine, bot, chatId, requestGeneration, eventVersion
+        )) {
+          addMessage("assistant", "_Stop failed: " + error.message + "_");
+        }
+      }
+    }
+
     // ── 历史 ──
 
     async function loadOlderHistory() {
@@ -124,6 +227,8 @@
       }
       state.chatId = chatId;
       state.streamMsgs = {};
+      state.activityRequestGeneration += 1;
+      app.activityEl.setActivity({ state: "loading", queued_messages: [] });
       app.refreshSessionList();
       const meta = (state.sessions[app.curKey()] || {})[chatId] || {};
       const serverList = state.serverSessions[app.curKey()] || [];
@@ -192,6 +297,17 @@
       app.multiplex.subscribe(machine, bot, chatId, handleEvent);
     }
 
+    function onMultiplexSubscribed(machine, bot, chatId) {
+      if (isCurrentChat(machine, bot, chatId)) refreshActivity();
+    }
+
+    function onMultiplexOffline() {
+      state.activityRequestGeneration += 1;
+      if (state.botMachine && state.bot && state.chatId) {
+        app.activityEl.setActivity({ state: "offline", queued_messages: [] });
+      }
+    }
+
     function handleEvent(ev) {
       switch (ev.type) {
         case "message": {
@@ -239,7 +355,18 @@
           scrollDown();
           break;
         }
-        case "_close": app.setConn("offline"); break;
+        case "session_state": {
+          state.activityEventVersion += 1;
+          app.activityEl.setActivity({
+            state: ev.state,
+            queued_messages: ev.queued_messages || [],
+          });
+          break;
+        }
+        case "_close":
+          app.setConn("offline");
+          onMultiplexOffline();
+          break;
       }
     }
 
@@ -275,6 +402,10 @@
     }
 
     // app.js（接线 + 启动）使用的公开接口：
+    app.activityEl.onStop = stopCurrentTurn;
+    app.activityEl.onRetry = refreshActivity;
+    app.onMultiplexSubscribed = onMultiplexSubscribed;
+    app.onMultiplexOffline = onMultiplexOffline;
     app.switchChat = switchChat;
     app.sendText = sendText;
     app.addMessage = addMessage;       // 启动时 "failed to connect" 提示
