@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,7 +35,12 @@ async def cmd_sessions(router: "Router", msg: "IncomingMessage", channel: "Chann
     from boxagent.sessions.browser import format_sessions_list
 
     arg = msg.text.strip().partition(" ")[2].strip()
-    text = format_sessions_list(query=arg, storage=router.storage, workspace=router.workspace)
+    text = await asyncio.to_thread(
+        format_sessions_list,
+        query=arg,
+        storage=router.storage,
+        workspace=router.workspace,
+    )
     await channel.send_text(msg.chat_id, text)
 
 

@@ -10,6 +10,60 @@ from boxagent.sessions.info_builder import (
 )
 
 
+async def test_builder_closes_backend_history(monkeypatch):
+    closed = False
+
+    class History:
+        async def get_session_info(self, session_id, project_id=""):
+            return None
+
+        async def close(self):
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(
+        "boxagent.sessions.info_builder.get_history",
+        lambda _backend_kind: History(),
+    )
+    monkeypatch.setattr(
+        "boxagent.sessions.info_builder._read_last_usage_from_disk",
+        _return_no_usage,
+    )
+
+    await build_session_info(
+        session_id="session-1", backend_kind="agent-sdk-copilot",
+    )
+
+    assert closed is True
+
+
+async def test_builder_closes_backend_history_after_lookup_failure(monkeypatch):
+    closed = False
+
+    class History:
+        async def get_session_info(self, session_id, project_id=""):
+            raise RuntimeError("lookup failed")
+
+        async def close(self):
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(
+        "boxagent.sessions.info_builder.get_history",
+        lambda _backend_kind: History(),
+    )
+
+    await build_session_info(
+        session_id="session-1", backend_kind="agent-sdk-copilot",
+    )
+
+    assert closed is True
+
+
+async def _return_no_usage(*_args):
+    return None
+
+
 async def test_builder_unknown_backend_returns_minimal_info():
     info = await build_session_info(
         session_id="sess_x", backend_kind="unknown",

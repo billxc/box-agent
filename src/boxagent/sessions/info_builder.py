@@ -8,6 +8,7 @@ for ``message_count``, ``last_ts``, and the most recent assistant turn's
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from boxagent.agent.session_info import SessionInfo
@@ -65,6 +66,7 @@ async def build_session_info(
     )
 
     if session_id and backend_kind in supported_backends():
+        history = None
         try:
             history = get_history(backend_kind)
             disk = await history.get_session_info(session_id, workspace)
@@ -79,6 +81,14 @@ async def build_session_info(
         except Exception as e:
             logger.debug("history lookup failed for %s/%s: %s",
                          backend_kind, session_id, e)
+        finally:
+            close_history = getattr(history, "close", None)
+            if close_history is not None:
+                try:
+                    await asyncio.wait_for(close_history(), timeout=5.0)
+                except Exception as e:
+                    logger.debug("history close failed for %s/%s: %s",
+                                 backend_kind, session_id, e)
 
     info.context_window = context_window_for(info.model)
     info.context_used = context_used_from_usage(info.last_turn_usage)

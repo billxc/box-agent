@@ -54,6 +54,51 @@ def test_sync_helpers_match_async_results(tmp_path):
     assert h.get_session_path_sync("nope") is None
 
 
+def test_loaders_unified_indexes_codex_paths_in_one_pass(tmp_path, monkeypatch):
+    sessions_dir = tmp_path / "codex"
+    workspace = tmp_path / "ws"
+    for index in range(3):
+        _write_rollout(sessions_dir / f"rollout-{index}.jsonl", [
+            {
+                "type": "session_meta",
+                "payload": {"id": f"sid-{index}", "cwd": str(workspace)},
+            },
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": f"message {index}"},
+            },
+        ])
+
+    read_count = 0
+    original_read = CodexAgentHistory._read_listing_entry
+
+    def count_read(history, path):
+        nonlocal read_count
+        read_count += 1
+        return original_read(history, path)
+
+    class EmptyClaudeHistory:
+        def list_projects_sync(self):
+            return []
+
+    monkeypatch.setattr(CodexAgentHistory, "_read_listing_entry", count_read)
+    monkeypatch.setattr(
+        "boxagent.sessions.browser.loaders.ClaudeAgentHistory",
+        EmptyClaudeHistory,
+    )
+    monkeypatch.setattr("boxagent.sessions.browser.loaders.CODEX_DIR", sessions_dir)
+
+    from boxagent.sessions.browser.loaders import _load_all_unified_sessions
+
+    entries = _load_all_unified_sessions(workspace=str(workspace))
+
+    assert len(entries) == 3
+    assert read_count == 3
+    assert {entry["_codex_path"] for entry in entries} == {
+        str(sessions_dir / f"rollout-{index}.jsonl") for index in range(3)
+    }
+
+
 def test_loaders_unified_includes_codex(tmp_path):
     """End-to-end: _load_all_unified_sessions walks the codex history
     factory and surfaces a Codex session in the unified list."""

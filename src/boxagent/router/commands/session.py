@@ -7,6 +7,7 @@ compaction. Anything that resets, resumes, or rebinds session state.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import TYPE_CHECKING
@@ -62,8 +63,10 @@ async def cmd_resume(router: "Router", msg: "IncomingMessage", channel: "Channel
     arg = msg.text.strip().partition(" ")[2].strip()
 
     from boxagent.sessions.browser import _load_all_unified_sessions
-    all_sessions = _load_all_unified_sessions(
-        storage=router.storage, workspace=router.workspace,
+    all_sessions = await asyncio.to_thread(
+        _load_all_unified_sessions,
+        storage=router.storage,
+        workspace=router.workspace,
     )
 
     if not arg:

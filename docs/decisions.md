@@ -479,3 +479,11 @@ WC 化后每个组件都要肉眼手验，迟早漏。加自动测试，但**不
 **1M context**：SDK 的 create/resume/set_model 都支持 `context_tier="long_context"`；本机账号的 model catalog 对 `gpt-5.6-sol/terra/luna` 和 `gpt-5.5/5.4` 报 `max_context_window_tokens=1,050,000`、`max_prompt_tokens=922,000`。BoxAgent 的 `BotConfig.copilot_context_tier` 默认 `long_context`，新建、恢复、fork 和 `/model` 切换全程传递；需要节省 extended-context credit 或兼容特殊 provider 时可显式设为 `default`。`ModelLimitsOverride` 不能突破服务端额度，不能拿它伪造 1M。
 
 **验证**：精确版本 `claude-agent-sdk 0.2.124` / `github-copilot-sdk 1.0.8` 下，全量 Python **1049 passed + 7 deselected**、Node **103 passed**、pyright 0 error、naming audit 无新增；真实 Copilot runtime 验证 model catalog、1M long-context send、BoxAgent streaming、session resume、STOP/cancel、history `get_events()` 与 fork 全通过；默认 long context 分别用 `gpt-5.6-sol`（1.05M catalog）和 `gpt-5-mini`（264K catalog）实发成功，后者确认 runtime 对非 1M model 不会因 tier 参数报错。
+
+## 2026-08-06 — sessions_list 历史扫描不得阻塞 event loop（yait #113）
+
+**现场**：devbox-xl 上用户询问“当前目录有哪些 Copilot session”后，整个 Web/API/cluster 同时失去响应，BoxAgent 主 Python 持续占满一核。`py-spy` 现场栈明确停在 `sessions_list → format_sessions_list → _load_all_unified_sessions → CodexAgentHistory.get_session_path_sync → _find_rollout_for → _read_listing_entry`。
+
+**根因**：`sessions_list` 虽是 async tool，却在 event loop 直接跑同步磁盘扫描；统一 loader 先遍历全部 Codex rollout 生成 session，再为每个 session 重扫全目录找 path，形成 O(N²)。`backend:agent-sdk-copilot` 也在全量加载之后才过滤，因此查询 Copilot 仍先扫描无关 Codex。另有 `/api/session_info` 创建 `CopilotAgentHistory` 后不 close，每次请求残留一个空闲 `copilot.exe`。
+
+**决定**：不删除 `codex-cli` backend——问题属于 history 聚合层，不是 Codex 执行 backend。`sessions_list`、`/sessions`、`/resume` 的同步历史读取全部进 `asyncio.to_thread`；Codex listing 单次遍历同时返回 `session_id → rollout path`；`backend:` 在 native history 加载前裁剪数据源；`build_session_info` 在 finally 关闭有 lifecycle 的 history implementation。Copilot native 全量 session 尚未接入统一 loader，当前 Copilot 列表仍来自 BoxAgent `session_history.yaml` annotations。
