@@ -1,2 +1,2 @@
-uv tool install . --reinstall --force
+uv tool install . --editable --force
 easy-service restart boxagent
