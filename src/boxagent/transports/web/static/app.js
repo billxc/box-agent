@@ -11,6 +11,7 @@
   const sessionsOf = $("sessions-of");
   const chatTitle = $("chat-title");
   const sessionInfoEl = $("session-info");
+  const activityEl = $("session-activity");
   const composer = $("composer");
   const input = $("input");
   const sendBtn = $("send");
@@ -40,6 +41,8 @@
     historyTotal: 0,      // 服务端报告的总条目数
     historyLoading: false,
     historyExhausted: false,
+    activityRequestGeneration: 0,
+    activityEventVersion: 0,
   };
   const HISTORY_PAGE_SIZE = 50;
 
@@ -238,7 +241,7 @@
   const app = {
     state, api, $, TOKEN, HISTORY_PAGE_SIZE,
     curKey, setConn, showRecapBanner,
-    chatTitle, sessionInfoEl, sendBtn, chatLog, recents,
+    chatTitle, sessionInfoEl, activityEl, sendBtn, chatLog, recents,
     refreshSessionList, fetchServerSessions, loadMachines,
   };
   // 一个页面级 multiplex WebSocket；controller 通过 app.multiplex

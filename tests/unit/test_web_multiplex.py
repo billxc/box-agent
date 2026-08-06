@@ -115,6 +115,26 @@ async def _next_sent(ws: _FakeWebSocket, timeout: float = 2.0) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_multiplex_acknowledges_only_after_subscription_is_installed():
+    bus = MessageBus(machine_id="local")
+    server = _make_server(bus)
+    websocket = _FakeWebSocket()
+    handler_task = await _run_handler(server, websocket)
+    try:
+        websocket.client_send_json({
+            "type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c1",
+        })
+        acknowledgement = await _next_sent(websocket)
+        assert acknowledgement == {
+            "type": "subscribed", "machine": "local", "bot": "b", "chat_id": "c1",
+        }
+        assert bus.has_subscribers("chat.local.b.c1")
+    finally:
+        websocket.client_disconnect()
+        await asyncio.wait_for(handler_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
 async def test_multiplex_delivers_tagged_events_for_subscribed_chat():
     bus = MessageBus(machine_id="local")
     server = _make_server(bus)
@@ -122,7 +142,7 @@ async def test_multiplex_delivers_tagged_events_for_subscribed_chat():
     task = await _run_handler(server, ws)
     try:
         ws.client_send_json({"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c1"})
-        await asyncio.sleep(0.05)
+        assert (await _next_sent(ws))["type"] == "subscribed"
         bus.publish("chat.local.b.c1", {"type": "message", "text": "hi"}, 1.0)
         frame = await _next_sent(ws)
         assert frame == {
@@ -143,7 +163,8 @@ async def test_multiplex_demuxes_two_chats_over_one_socket():
     try:
         ws.client_send_json({"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c1"})
         ws.client_send_json({"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c2"})
-        await asyncio.sleep(0.05)
+        acknowledgements = [await _next_sent(ws), await _next_sent(ws)]
+        assert [frame["chat_id"] for frame in acknowledgements] == ["c1", "c2"]
         bus.publish("chat.local.b.c2", {"type": "typing"}, 1.0)
         bus.publish("chat.local.b.c1", {"type": "message", "text": "x"}, 2.0)
         got = [await _next_sent(ws), await _next_sent(ws)]
@@ -156,6 +177,47 @@ async def test_multiplex_demuxes_two_chats_over_one_socket():
 
 
 @pytest.mark.asyncio
+async def test_multiplex_duplicate_subscribe_acks_without_duplicate_delivery():
+    bus = MessageBus(machine_id="local")
+    server = _make_server(bus)
+    websocket = _FakeWebSocket()
+    handler_task = await _run_handler(server, websocket)
+    selector = {"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c1"}
+    try:
+        websocket.client_send_json(selector)
+        websocket.client_send_json(selector)
+        acknowledgements = [await _next_sent(websocket), await _next_sent(websocket)]
+        assert all(frame["type"] == "subscribed" for frame in acknowledgements)
+
+        bus.publish("chat.local.b.c1", {"type": "message", "text": "once"}, 1.0)
+        event = await _next_sent(websocket)
+        assert event["event"]["text"] == "once"
+        with pytest.raises(asyncio.TimeoutError):
+            await _next_sent(websocket, timeout=0.2)
+    finally:
+        websocket.client_disconnect()
+        await asyncio.wait_for(handler_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_multiplex_unknown_frame_has_no_ack_or_subscription():
+    bus = MessageBus(machine_id="local")
+    server = _make_server(bus)
+    websocket = _FakeWebSocket()
+    handler_task = await _run_handler(server, websocket)
+    try:
+        websocket.client_send_json({
+            "type": "future", "machine": "local", "bot": "b", "chat_id": "c1",
+        })
+        with pytest.raises(asyncio.TimeoutError):
+            await _next_sent(websocket, timeout=0.2)
+        assert not bus.has_subscribers("chat.local.b.c1")
+    finally:
+        websocket.client_disconnect()
+        await asyncio.wait_for(handler_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
 async def test_multiplex_unsubscribe_stops_delivery():
     bus = MessageBus(machine_id="local")
     server = _make_server(bus)
@@ -163,7 +225,7 @@ async def test_multiplex_unsubscribe_stops_delivery():
     task = await _run_handler(server, ws)
     try:
         ws.client_send_json({"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c1"})
-        await asyncio.sleep(0.05)
+        assert (await _next_sent(ws))["type"] == "subscribed"
         ws.client_send_json({"type": "unsubscribe", "machine": "local", "bot": "b", "chat_id": "c1"})
         await asyncio.sleep(0.05)
         # unsubscribe 后总线对该 topic 没有订阅者了。
@@ -184,7 +246,8 @@ async def test_multiplex_closes_all_subscriptions_on_disconnect():
     task = await _run_handler(server, ws)
     ws.client_send_json({"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c1"})
     ws.client_send_json({"type": "subscribe", "machine": "local", "bot": "b", "chat_id": "c2"})
-    await asyncio.sleep(0.05)
+    await _next_sent(ws)
+    await _next_sent(ws)
     assert bus.has_subscribers("chat.local.b.c1")
     assert bus.has_subscribers("chat.local.b.c2")
     ws.client_disconnect()

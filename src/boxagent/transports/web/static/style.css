@@ -457,6 +457,85 @@ body.sidebar-dragging * { user-select: none !important; }
 .session-info { display: block; font-size: 10px; color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: uppercase; letter-spacing: 0.08em; }
 .session-info.hidden { display: none; }
 
+session-activity {
+  display: block;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--rule);
+  font: 700 10px/1.3 var(--mono);
+  letter-spacing: 0.12em;
+}
+.session-activity-status {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 16px;
+}
+.session-activity-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-dim);
+}
+.session-activity-state::before {
+  content: "";
+  inline-size: 7px;
+  block-size: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+session-activity[data-state="pending"] .session-activity-state {
+  color: var(--amber);
+  animation: phosphorPulse 1.1s steps(2) infinite;
+}
+session-activity[data-state="stopped"] .session-activity-state { color: var(--red); }
+session-activity[data-state="loading"] .session-activity-state,
+session-activity[data-state="unknown"] .session-activity-state,
+session-activity[data-state="offline"] .session-activity-state { color: var(--ink-dim); }
+.session-activity-stop,
+.session-activity-retry {
+  margin-left: auto;
+  min-block-size: 44px;
+  padding: 5px 12px;
+  border: 1px solid var(--red);
+  background: transparent;
+  color: var(--red);
+  font: 700 10px/1 var(--mono);
+  letter-spacing: 0.14em;
+}
+.session-activity-stop:hover:not(:disabled) { background: var(--red); color: var(--bg); }
+.session-activity-retry { border-color: var(--cyan); color: var(--cyan); }
+.session-activity-retry:hover:not(:disabled) { background: var(--cyan); color: var(--bg); }
+.session-activity-stop:disabled, .session-activity-retry:disabled { opacity: 0.45; cursor: wait; }
+.session-activity-stop.hidden,
+.session-activity-retry.hidden,
+.session-activity-queue.hidden { display: none; }
+.session-activity-queue {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 7px 16px 9px;
+  border-top: 1px dashed var(--rule-2);
+}
+.session-activity-queue-label { color: var(--cyan); white-space: nowrap; }
+.session-activity-queue-list {
+  margin: 0;
+  padding: 0 0 0 24px;
+  max-height: min(24vh, 180px);
+  overflow-y: auto;
+  color: var(--ink);
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.session-activity-queue-list li {
+  padding: 0 0 5px 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.session-activity-queue-list li::marker { color: var(--cyan); font-variant-numeric: tabular-nums; }
+
 #recap-banner {
   display: flex; align-items: flex-start; gap: 10px;
   padding: 10px 16px;
@@ -860,5 +939,12 @@ body.sidebar-dragging * { user-select: none !important; }
     content: ""; position: fixed; inset: 0;
     background: rgba(0,0,0,0.6); z-index: 15;
   }
+  .session-activity-status { padding-inline: 12px; }
+  .session-activity-queue {
+    grid-template-columns: 1fr;
+    gap: 6px;
+    padding-inline: 12px;
+  }
+  .session-activity-queue-list { padding-left: 22px; }
 }
 

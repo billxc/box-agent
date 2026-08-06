@@ -14,6 +14,8 @@
 - **每轮诊断**：`last_turn_failed` / `last_turn_error` —— `send` 不抛异常，把最终成败写这两个字段，Router 读它判断（`router/core.py:237`）。
 - **方法**：`start()`（同步非阻塞）/ `stop()` / `send(message, callback, ...)` / `cancel()` / `reset_session()` / `wait_idle()` / `fork_and_send(...)`。
 
+`backend.state` **不是 chat 运行状态的权威**：各实现的 `cancel()` 可能在 Router task / pool active backend 真正释放前先写 `idle`。Web UI 的 `IDLE/PENDING/STOPPED` 必须读 `Router.activity_snapshot()`；中断必须走 `Router.cancel_chat()`，由它兼容 Claude 的 task cancel、Codex 的 process kill 与 Copilot 的 abort/unblock。
+
 合法 `ai_backend` 字符串的唯一真源：`agent/protocol.py:35 BACKEND_KINDS`。
 
 ## 四种 kind，三个实现类
@@ -31,7 +33,10 @@
 > - `AgentSDKClaude` / `AgentSDKCopilot` 的 `send()` **直接 inline 跑** —— 串行化靠上层
 >   `SessionPool` 一个 chat_id 独占一个 backend 实例。
 > - `CodexProcess`（继承 `base_cli.py:BaseCLIProcess`）有**自己的串行消息队列** + `_process_queue`
->   循环，每轮 spawn 一个子进程；`send` 只是把消息 put 进队列再 `await done`。
+>   循环，每轮 spawn 一个子进程；`send` 只是把消息 put 进队列再 `await completion`。`stop()`
+>   先拒绝新 send，再 cancel/drain active + queued ownership，停止 worker，并 settle 每个 caller；dead
+>   后 send 立即报错。`callback.on_error` 自己抛错只记 delivery failure，不会杀掉 worker 或覆盖 backend
+>   原始 diagnostics，后续 turn 继续串行执行。
 
 ### AgentSDKClaude（主参考，`sdk_claude_process.py`）
 
@@ -51,12 +56,12 @@
 - session_id = `thread.started` 事件里的 `thread_id`。
 - system prompt 走 Codex 的 `-c developer_instructions="..."`；MCP 走 `-c mcp_servers.X.url` + `http_headers`。
 - `yolo` → `--dangerously-bypass-approvals-and-sandbox`。
-- `cancel()` 杀整个进程组（Unix `killpg`，Windows `taskkill /T /F`）—— codex 在 node 下有子进程。
+- `cancel()` 杀整个进程组（Unix `killpg`，Windows `taskkill /T /F`）—— codex 在 node 下有子进程。每个 queue item 在 enqueue 时就带 cancel token；即使 STOP 发生在 `_process` 赋值前，worker 也会 skip 或在 spawn 返回后立即杀掉，`cancel()` 等 turn completion 后才确认。
 - `supports_fork = False`（base 的 `fork_and_send` 直接 `raise NotImplementedError`）。
 
 ### AgentSDKCopilot（`sdk_copilot_process.py`）
 
-- **共享 class 级 `CopilotClient`**（子进程，启动 ~7s），refcount 记数（`_acquire_shared_client` / `_release_shared_client`）。SessionPool size N → N 个 backend 实例，但都 multiplex 到同一个 CLI 子进程。
+- **共享 class 级 `CopilotClient`**（子进程，启动 ~7s），refcount 记数（`_acquire_shared_client` / `_release_shared_client`）。SessionPool size N → N 个 backend 实例，但都 multiplex 到同一个 CLI 子进程。shared lock 内先把 provisional client `start()` 成功，再 publish 到 global 并加 refcount；startup exception / `CancelledError` 会先 cleanup provisional client，global 仍为空，下一次 acquire 必然新建。per-turn cancel token 与 active task 在 client/session preflight 前建立；startup 中 STOP 会取消该 task 并立即返回，不等待慢或挂死的 startup。`send()` / Router 仍持有 turn 与 pool ownership，直到事务性 provisional cleanup 真正完成；本轮绝不进入 `_session.send()`，下一轮会用全新 client/session 继续。
 - 每实例一个 `CopilotSession`，首个 `send` 懒建（或 `resume_session`）。
 - **system_message 只能在 create_session 时给**（append 模式），首轮的 append_system_prompt 会粘住整个 session —— 要刷新只能 `reset_session`（`/new` `/compact` `/backend` 都会）。
 - 非 yolo 模式 **拒绝所有工具调用**（`_deny_all`，`sdk_copilot_process.py:55`）—— 交互式审批还没接。

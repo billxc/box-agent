@@ -11,6 +11,13 @@ function camelToKebab(name) {
   return name.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
 }
 
+function escapeTextContent(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 class ClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
   add(...cs) { for (const c of cs) if (c) this.set.add(c); this._sync(); }
@@ -53,8 +60,13 @@ class El {
   set innerHTML(v) { this._innerHTML = String(v); this.children = []; }
   get className() { return this._className; }
   set className(v) { this._className = v; this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get childElementCount() { return this.children.length; }
   get textContent() { return this._textContent; }
-  set textContent(v) { this._textContent = String(v); this.children = []; }
+  set textContent(v) {
+    this._textContent = String(v);
+    this._innerHTML = escapeTextContent(v);
+    this.children = [];
+  }
   setAttribute(k, v) { this.attributes[k] = String(v); }
   getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; }
   hasAttribute(k) { return k in this.attributes; }

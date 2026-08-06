@@ -40,7 +40,7 @@ src/boxagent/
 │   ├── telegram_notifier.py 独立 Telegram 推送订阅者
 │   └── web_stream.py        web UI SSE 订阅者（EventStreamSubscriber）
 ├── router/
-│   ├── core.py              Router（鉴权 / 命令 / dispatch）
+│   ├── core.py              Router（鉴权 / 命令 / dispatch；per-chat IDLE/PENDING/STOPPED + queued 正文的运行时权威）
 │   ├── callback.py          ChannelCallback / TextCollector / log_turn
 │   ├── context.py           system prompt 拼接（含 BOXAGENT.md）
 │   ├── env_builder.py       IncomingMessage → AgentEnv
@@ -65,7 +65,7 @@ src/boxagent/
 ├── transports/
 │   ├── base.py              Channel Protocol / IncomingMessage / Attachment / StreamHandle
 │   ├── telegram/            TelegramChannel + md 格式 + 长消息 splitter
-│   ├── web/                 WebChannel + WebHttpServer（Starlette + Hypercorn, HTTP/2）+ static 前端
+│   ├── web/                 WebChannel + WebHttpServer（Starlette + Hypercorn, HTTP/2；session state/cancel 本机与跨机路由）+ static 前端
 │   └── mcp/                 create_mcp_app + McpHttpServer（streamable-http）
 ├── sessions/
 │   ├── storage.py           Storage（sessions.yaml 绑定 chat_id→session_id + previous_session_ids 链；session_history.yaml recents；transcripts/）
@@ -121,6 +121,8 @@ src/boxagent/
 5. `agent/protocol.py` —— AgentBackend Protocol（4 个 backend 共同接口）
 6. `agent/backend_factory.py` —— `create_backend()` 按 `ai_backend` 选实现
 7. `agent/sdk_claude_process.py` —— 主参考实现（`claude-cli` 也被静默重定向到它；其它三个 backend 形态类似）
+
+Router 还维护每个 chat 的运行时状态：`_running_chats` 跨 queued turn 的 pool 释放/重借窗口保持独占，`_stopped_chats` 保存显式 STOP 状态，`activity_snapshot()` 返回 `state + queued_messages`。普通 turn 与 command metadata 标记的 session-exclusive 命令（`/new`、`/resume`、`/model`、`/cd`、`/backend`、`/compact`）共用这套 owner，并由 arrival-time FIFO barrier 预留命令位置：命令前已排队的消息仍可由旧 turn 合并续跑，命令后的消息必须等 mutation 完成、再用新 session/backend binding 执行；`/cancel` 刻意保持即时，不排队。等待中的命令 task 被取消会原样传播 `CancelledError`，命令不再延后执行；barrier recovery 只续跑其后文本并清理 reservation，失败/取消都不会把 later messages 卡住。exclusive command 无论成功或抛错都先安全续跑 queued follow-up，若 command 与 follow-up 都失败，仍向调用者保留原 command exception。`/compact` 在 pool release 前显式抓取 `stop_requested + last_turn_failed + last_turn_error`，STOP 或 failed turn 即使已有 partial text 也绝不清 session、保存 summary 或宣布成功。`cancel_chat()` 只中断当前 turn。WebChannel 通过 callback 把 `session_state` 发布到既有 `chat.<machine>.<bot>.<chat_id>` topic；Web API 的 `GET /api/session_state` 与 `POST /api/session/cancel` 对远端机器复用 RequestReply 中继，cancel body 必须是 object，三个 selector 必须是非空字符串。
 
 **cluster**：
 8. `cluster/registry.py` 顶部 docstring —— host↔guest wire protocol

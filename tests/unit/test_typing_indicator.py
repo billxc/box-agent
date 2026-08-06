@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 from boxagent.transports.base import Attachment, IncomingMessage, StreamHandle
 from boxagent.router import Router
 from boxagent.router import ChannelCallback
+from boxagent.testing.mocks import MockBackend
 
 
 @pytest.fixture
@@ -363,9 +364,9 @@ class TestDispatchTyping:
 class TestConcurrentCommandDuringDispatch:
     """System commands arriving while a dispatch is in progress."""
 
-    @pytest.mark.parametrize("cmd", ["/status", "/new", "/cancel", "/resume", "/start", "/help", "/verbose", "/sync_skills"])
+    @pytest.mark.parametrize("cmd", ["/status", "/cancel", "/start", "/help", "/verbose", "/sync_skills"])
     async def test_command_during_busy_dispatch(self, cmd):
-        """Command responds immediately even while CLI is busy."""
+        """Non-exclusive command responds immediately while CLI is busy."""
         channel = _make_router_channel()
         dispatch_done = asyncio.Event()
 
@@ -395,6 +396,34 @@ class TestConcurrentCommandDuringDispatch:
         # Clean up: unblock dispatch
         dispatch_done.set()
         await dispatch_task
+
+    @pytest.mark.parametrize("cmd", ["/new", "/resume"])
+    async def test_session_exclusive_command_waits_for_busy_dispatch(self, cmd):
+        channel = _make_router_channel()
+        dispatch_done = asyncio.Event()
+
+        async def slow_send(prompt, callback, model="", chat_id="", append_system_prompt="", env=None):
+            await dispatch_done.wait()
+
+        backend = MockBackend(session_id="session-active")
+        backend.script_handler(slow_send)
+        router = _make_router(channel, backend)
+
+        dispatch_task = asyncio.create_task(
+            router.handle_message(_msg("long running task"))
+        )
+        await asyncio.sleep(0.05)
+
+        channel.send_text.reset_mock()
+        command_task = asyncio.create_task(router.handle_message(_msg(cmd)))
+        await asyncio.sleep(0)
+        assert not command_task.done()
+        channel.send_text.assert_not_called()
+
+        dispatch_done.set()
+        await dispatch_task
+        await command_task
+        channel.send_text.assert_called()
 
     async def test_command_does_not_disrupt_active_typing(self):
         """A /status during dispatch doesn't kill the dispatch's typing task."""

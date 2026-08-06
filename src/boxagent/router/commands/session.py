@@ -19,7 +19,12 @@ if TYPE_CHECKING:
     from boxagent.transports.base import Channel, IncomingMessage
 
 
-@command("/new", help="Start a fresh conversation", category=CommandCategory.SESSION)
+@command(
+    "/new",
+    help="Start a fresh conversation",
+    category=CommandCategory.SESSION,
+    session_exclusive=True,
+)
 async def cmd_new(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     chat_id = msg.chat_id
     if router.pool:
@@ -36,19 +41,19 @@ async def cmd_new(router: "Router", msg: "IncomingMessage", channel: "Channel") 
 @command("/cancel", help="Cancel the current running task", category=CommandCategory.SESSION)
 async def cmd_cancel(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     chat_id = msg.chat_id
-    if router.pool:
-        active = router.pool.get_active(chat_id)
-        if active:
-            await active.cancel()
-            await channel.send_text(chat_id, "Cancelled current task.")
-        else:
-            await channel.send_text(chat_id, "No active task to cancel.")
-    else:
-        await router.backend.cancel()
+    cancelled = await router.cancel_chat(chat_id)
+    if cancelled:
         await channel.send_text(chat_id, "Cancelled current task.")
+    else:
+        await channel.send_text(chat_id, "No active task to cancel.")
 
 
-@command("/resume", help="List or restore a previous session", category=CommandCategory.SESSION)
+@command(
+    "/resume",
+    help="List or restore a previous session",
+    category=CommandCategory.SESSION,
+    session_exclusive=True,
+)
 async def cmd_resume(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     if not router.storage:
         await channel.send_text(msg.chat_id, "Resume history is unavailable (storage is disabled).")
@@ -160,7 +165,12 @@ async def _do_resume_native(
     await channel.send_text(chat_id, "\n".join(info_parts))
 
 
-@command("/model", help="Show or switch model (e.g. /model sonnet)", category=CommandCategory.SESSION)
+@command(
+    "/model",
+    help="Show or switch model (e.g. /model sonnet)",
+    category=CommandCategory.SESSION,
+    session_exclusive=True,
+)
 async def cmd_model(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     """Show or switch the model for this chat."""
     chat_id = msg.chat_id
@@ -183,7 +193,12 @@ async def cmd_model(router: "Router", msg: "IncomingMessage", channel: "Channel"
     await channel.send_text(chat_id, f"Model switched: {current} → {new_model}")
 
 
-@command("/cd", help="Show or switch workspace (e.g. /cd ~/projects)", category=CommandCategory.SESSION)
+@command(
+    "/cd",
+    help="Show or switch workspace (e.g. /cd ~/projects)",
+    category=CommandCategory.SESSION,
+    session_exclusive=True,
+)
 async def cmd_cd(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     """Show or switch the working directory for this chat."""
     chat_id = msg.chat_id
@@ -222,6 +237,7 @@ async def cmd_cd(router: "Router", msg: "IncomingMessage", channel: "Channel") -
     "/backend",
     help="Show or switch AI backend (claude-cli/codex-cli/agent-sdk-*)",
     category=CommandCategory.SESSION,
+    session_exclusive=True,
 )
 async def cmd_backend(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     """Show or switch the AI backend."""
@@ -277,7 +293,12 @@ async def cmd_backend(router: "Router", msg: "IncomingMessage", channel: "Channe
     await channel.send_text(msg.chat_id, f"Backend switched: {old_kind} → {new_kind}")
 
 
-@command("/compact", help="Summarize and start a new session with context", category=CommandCategory.SESSION)
+@command(
+    "/compact",
+    help="Summarize and start a new session with context",
+    category=CommandCategory.SESSION,
+    session_exclusive=True,
+)
 async def cmd_compact(router: "Router", msg: "IncomingMessage", channel: "Channel") -> None:
     """Summarize current conversation, reset session, carry summary forward."""
     chat_id = msg.chat_id
@@ -339,11 +360,18 @@ async def cmd_compact(router: "Router", msg: "IncomingMessage", channel: "Channe
     collector = TextCollector()
     await channel.show_typing(chat_id)
     try:
-        env = router._build_env(msg)
-        async with router._acquire_proc(chat_id) as backend:
-            await backend.send(summary_prompt, collector, env=env)
-    except Exception as e:
-        await channel.send_text(chat_id, f"Failed to generate summary: {e}")
+        outcome = await router._send_backend_command_turn(
+            msg, summary_prompt, collector,
+        )
+    except Exception as error:
+        await channel.send_text(chat_id, f"Failed to generate summary: {error}")
+        return
+
+    if outcome.stop_requested:
+        return
+    if outcome.turn_failed:
+        error_detail = outcome.turn_error or "backend turn failed"
+        await channel.send_text(chat_id, f"Failed to generate summary: {error_detail}")
         return
 
     summary = collector.text.strip()

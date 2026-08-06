@@ -233,6 +233,7 @@ class Gateway:
             storage=storage,
             web_channels=self._bots.web_channels,
             pools=self._bots.pools,
+            routers=self._bots.routers,
             topology=self._topology,
             cluster_rpc=self._cluster_rpc,
             cluster_routes=self._cluster_routes,

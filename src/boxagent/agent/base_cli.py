@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -19,6 +20,18 @@ if TYPE_CHECKING:
     from boxagent.agent_env import AgentEnv
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _QueuedTurn:
+    message: str
+    callback: AgentCallback
+    model_override: str
+    chat_id: str
+    append_system_prompt: str
+    env: AgentEnv | None
+    completion: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: bool = False
 
 
 @dataclass
@@ -51,8 +64,11 @@ class BaseCLIProcess:
     )
     _cancelled: bool = field(default=False, repr=False)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-    _queue: asyncio.Queue = field(default_factory=asyncio.Queue, repr=False)
+    _queue: asyncio.Queue[_QueuedTurn] = field(default_factory=asyncio.Queue, repr=False)
     _queue_task: asyncio.Task | None = field(default=None, repr=False)
+    _pending_turns: list[_QueuedTurn] = field(default_factory=list, repr=False)
+    _active_turn: _QueuedTurn | None = field(default=None, repr=False)
+    _stopping: bool = field(default=False, init=False, repr=False)
     last_turn_failed: bool = field(default=False, init=False, repr=False)
     last_turn_error: str = field(default="", init=False, repr=False)
     _turn_error_detail: str = field(default="", init=False, repr=False)
@@ -66,51 +82,73 @@ class BaseCLIProcess:
 
     async def send(self, message: str, callback: AgentCallback, model: str = "", chat_id: str = "", append_system_prompt: str = "", env: AgentEnv | None = None):
         """Enqueue a message. Returns when the turn completes."""
-        done = asyncio.Event()
-        await self._queue.put((message, callback, done, model, chat_id, append_system_prompt, env))
-        await done.wait()
+        if self.state == "dead" or self._stopping:
+            raise RuntimeError(f"{type(self).__name__} is dead")
+        turn = _QueuedTurn(
+            message=message,
+            callback=callback,
+            model_override=model,
+            chat_id=chat_id,
+            append_system_prompt=append_system_prompt,
+            env=env,
+        )
+        self._pending_turns.append(turn)
+        await self._queue.put(turn)
+        await turn.completion.wait()
 
     async def wait_idle(self):
         """Wait until no turn is in progress."""
         await self._idle_event.wait()
 
     async def cancel(self):
-        """Cancel the current turn by killing the subprocess tree."""
+        """Cancel the current turn and wait until it cannot spawn or emit."""
+        turn = self._active_turn
+        if turn is None and self._pending_turns:
+            turn = self._pending_turns[0]
+        if turn is not None:
+            turn.cancelled = True
         self._cancelled = True
-        if self._process and self._process.returncode is None:
-            pid = self._process.pid
-            if sys.platform == "win32":
-                # On Windows, terminate()/kill() only kills the direct process,
-                # leaving child processes (e.g. codex.exe under node.exe) alive.
-                # Use taskkill /T /F to kill the entire process tree.
-                try:
-                    process = await asyncio.create_subprocess_exec(
-                        "taskkill", "/PID", str(pid), "/T", "/F",
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await asyncio.wait_for(process.wait(), timeout=5.0)
-                except Exception:
-                    # Fallback to regular kill
-                    self._process.kill()
-            else:
-                # Unix: kill the entire process group (created by start_new_session)
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    self._process.terminate()
-            try:
-                await asyncio.wait_for(self._wait_process(), timeout=3.0)
-            except asyncio.TimeoutError:
-                if sys.platform == "win32":
-                    self._process.kill()
-                else:
-                    try:
-                        os.killpg(os.getpgid(pid), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        self._process.kill()
+        await self._terminate_process()
+        if (
+            turn is not None
+            and not turn.completion.is_set()
+            and self._queue_task is not asyncio.current_task()
+        ):
+            await turn.completion.wait()
         self.state = "idle"
         self._idle_event.set()
+
+    async def _terminate_process(self) -> None:
+        process = self._process
+        if process is None or process.returncode is not None:
+            return
+        process_id = process.pid
+        if sys.platform == "win32":
+            # Windows 普通 kill 留子进程，优先终止整棵进程树。
+            try:
+                taskkill_process = await asyncio.create_subprocess_exec(
+                    "taskkill", "/PID", str(process_id), "/T", "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(taskkill_process.wait(), timeout=5.0)
+            except Exception:
+                process.kill()
+        else:
+            try:
+                os.killpg(os.getpgid(process_id), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            if sys.platform == "win32":
+                process.kill()
+            else:
+                try:
+                    os.killpg(os.getpgid(process_id), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    process.kill()
 
     async def reset_session(self):
         """Cancel any active turn and drop session continuity."""
@@ -128,15 +166,40 @@ class BaseCLIProcess:
         )
 
     async def stop(self):
-        """Graceful shutdown."""
-        await self.cancel()
-        if self._queue_task:
-            self._queue_task.cancel()
+        """Stop the worker and complete every enqueued caller."""
+        if self.state == "dead":
+            return
+        self._stopping = True
+        owned_turns = list(self._pending_turns)
+        if self._active_turn is not None:
+            owned_turns.append(self._active_turn)
+        for turn in owned_turns:
+            turn.cancelled = True
+        self._cancelled = True
+
+        await self._terminate_process()
+        queue_task = self._queue_task
+        if queue_task is not None and queue_task is not asyncio.current_task():
+            queue_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await queue_task
+
+        while True:
             try:
-                await self._queue_task
-            except asyncio.CancelledError:
-                pass
+                queued_turn = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            queued_turn.cancelled = True
+            owned_turns.append(queued_turn)
+
+        for turn in owned_turns:
+            if not turn.completion.is_set():
+                turn.completion.set()
+        self._pending_turns.clear()
+        self._active_turn = None
+        self._queue_task = None
         self.state = "dead"
+        self._idle_event.set()
 
     async def _wait_process(self):
         if self._process:
@@ -146,30 +209,48 @@ class BaseCLIProcess:
         """Consume messages serially, spawning a process per turn."""
         while True:
             try:
-                message, callback, done, model_override, chat_id, append_system_prompt, env = await self._queue.get()
+                turn = await self._queue.get()
             except asyncio.CancelledError:
                 return
 
+            with contextlib.suppress(ValueError):
+                self._pending_turns.remove(turn)
+            self._active_turn = turn
             self._idle_event.clear()
             self.state = "busy"
-            self._cancelled = False
+            self._cancelled = turn.cancelled
             self.last_turn_failed = False
             self.last_turn_error = ""
             self._turn_error_detail = ""
 
             try:
-                await self._execute_turn(message, callback, model_override, chat_id, append_system_prompt, env=env)
-            except Exception as e:
-                self.last_turn_failed = True
-                self.last_turn_error = f"Turn failed: {e}"
-                if not self._cancelled:
-                    await callback.on_error(self.last_turn_error)
-                logger.exception("Error during turn execution")
+                if not turn.cancelled:
+                    await self._execute_turn(
+                        turn.message,
+                        turn.callback,
+                        turn.model_override,
+                        turn.chat_id,
+                        turn.append_system_prompt,
+                        env=turn.env,
+                    )
+            except Exception as error:
+                if self.last_turn_failed:
+                    logger.exception("Error callback delivery failed")
+                else:
+                    self.last_turn_failed = True
+                    self.last_turn_error = f"Turn failed: {error}"
+                    logger.exception("Error during turn execution")
+                    if not turn.cancelled:
+                        try:
+                            await turn.callback.on_error(self.last_turn_error)
+                        except Exception:
+                            logger.exception("Error callback delivery failed")
             finally:
                 self.state = "idle"
                 self._process = None
+                self._active_turn = None
                 self._idle_event.set()
-                done.set()
+                turn.completion.set()
 
     # --- Subclass hooks ---
 
@@ -285,12 +366,18 @@ class BaseCLIProcess:
             start_new_session=(sys.platform != "win32"),
         )
 
+        if self._active_turn is not None and self._active_turn.cancelled:
+            await self._terminate_process()
+            return
+
         if stdin_text is not None and self._process.stdin:
             self._process.stdin.write(stdin_text.encode())
             self._process.stdin.close()
 
         assert self._process.stdout is not None  # PIPE ensured above
         async for line in self._process.stdout:
+            if self._active_turn is not None and self._active_turn.cancelled:
+                break
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -300,7 +387,7 @@ class BaseCLIProcess:
 
         await self._process.wait()
 
-        if self._cancelled:
+        if self._active_turn is not None and self._active_turn.cancelled:
             return
 
         stderr_out = b""

@@ -37,10 +37,12 @@ Telegram/Web ──IncomingMessage──► Router.handle_message           (cor
              ┌── trusted 或 uid∈allowed_users? ──否──► "Unauthorized" 拒绝   (core.py:96)
              │
              ├── text 以 "/" 开头 且命中 COMMAND_REGISTRY? ──► 命令 handler → return
+             │       （session_exclusive metadata：等当前 owner release，再进入同一 tracked activity；
+             │        /cancel 不标记，保持即时）
              │
-             ├── pool.get_active(chat_id) 忙? ──► 存入 _pending_messages，return
-             │                                    （本轮结束后 _dispatch 合并成
-             │                                     "[Messages arrived...]" 追加一轮）
+             ├── chat_id 在 _running_chats? ──► 存入 _pending_messages，return
+             │                                    （同步发布含完整正文的 session_state；
+             │                                     本轮结束后合并成 "[Messages arrived...]" 追加一轮）
              ▼
         _dispatch(msg) ──► _dispatch_one(msg)                     (core.py:126/165)
              │
@@ -61,7 +63,8 @@ Telegram/Web ──IncomingMessage──► Router.handle_message           (cor
 
 **关键事实**（全部来自 `router/core.py`）：
 
-- **全程独占 chat_id、单一 backend、无跨 bot 调用**。`_dispatch` 是"跑一轮 + drain 缓冲消息"的循环，`_dispatch_one` 是单轮。
+- **全程独占 chat_id、单一 backend、无跨 bot 调用**。`_running_chats` 在 queued turn 之间保持标记，不依赖可能已经先变 idle 的 `backend.state`，也不在 pool release/reacquire 窗口放进第二条 dispatch。`CommandSpec.session_exclusive=True` 的 `/new`、`/resume`、`/model`、`/cd`、`/backend`、`/compact` 在到达时立即插入 FIFO barrier：命令前的 queued text 留给旧 owner，命令后的 text 等 mutation 完成后按新 binding 续跑。等待命令自身被取消会传播 `CancelledError`，recovery 只接管 barrier 后文本并最终移除 reservation；命令失败也会 drain queue、释放 barrier，双失败保留原 command error。`/cancel` 不标记，保持即时。`_dispatch` 是"跑一轮 + drain 缓冲消息"的循环，`_dispatch_one` 是单轮。
+- **Router 是 Web session activity 的权威**：`activity_snapshot(chat_id)` 返回 `idle/pending/stopped + queued_messages`；`cancel_chat()` 只停当前 turn。STOP 时 queue 保留；有 queue 就发 `stopped → pending` 并继续原有合并 follow-up，无 queue 则保持 stopped 到下一条用户消息。`/compact` 在 backend release 前把 `stop_requested`、`last_turn_failed`、`last_turn_error` 固化成 outcome；partial output 永远不能覆盖 STOP / failure。
 - `trusted=True` 绕过 `allowed_users`（`core.py:96`）—— 现在只有 cluster 中继消息打这个标记（`transports/base.py:33`）。**中继 sender 无验证**，是 cluster 信任模型的软点。
 - `_compact_summaries` / `_resume_contexts` 是 Router 实例的**内存 dict**（`core.py:44-45`），跨进程重启丢失。两者都**只在 turn 成功后消费**（`core.py:241-247`），失败留着给重试。compact 的历史另靠 storage 链式保存持久化，不受内存 dict 丢失影响。
 

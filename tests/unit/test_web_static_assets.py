@@ -41,3 +41,11 @@ def test_css_declares_utf8_charset_at_byte_zero(css_path: Path):
         "The @charset rule has to be the very first bytes of the file or the "
         "browser ignores it and may decode the stylesheet as non-UTF-8."
     )
+
+
+def test_session_activity_controls_have_mobile_touch_target():
+    stylesheet = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
+    controls_start = stylesheet.index(".session-activity-stop,\n.session-activity-retry")
+    controls_end = stylesheet.index("}", controls_start)
+    controls_rule = stylesheet[controls_start:controls_end]
+    assert "min-block-size: 44px" in controls_rule

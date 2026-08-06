@@ -26,6 +26,10 @@ function makeApp(over = {}) {
     showRecapBanner: rec("showRecapBanner"),
     chatTitle: { textContent: "" },
     sessionInfoEl: { setInfo: (v) => calls.push(["setInfo", v]) },
+    activityEl: {
+      setActivity: (value) => calls.push(["setActivity", value]),
+      onStop: null,
+    },
     sendBtn: { disabled: false },
     multiplex: {
       subscribe: (machine, bot, chatId, handler) => calls.push(["mux.subscribe", machine, bot, chatId, handler]),
@@ -53,10 +57,11 @@ const arg2 = (app, n) => (app._calls.find((c) => c[0] === n) || []).slice(1);
 
 test("ChatController attaches the public surface + wires onLoadOlder", () => {
   const app = makeApp();
-  for (const k of ["switchChat", "sendText", "addMessage", "openStream", "handleEvent"]) {
+  for (const k of ["switchChat", "sendText", "addMessage", "openStream", "handleEvent", "onMultiplexSubscribed", "onMultiplexOffline"]) {
     assert.equal(typeof app[k], "function", k);
   }
   assert.equal(typeof app.chatLog.onLoadOlder, "function", "onLoadOlder wired");
+  assert.equal(typeof app.activityEl.onRetry, "function", "activity retry wired");
 });
 
 // ── handleEvent 事件处理 ──
@@ -107,10 +112,37 @@ test("tool_call / tool_result route to chatLog", () => {
   assert.ok(has(app, "applyToolResult"));
 });
 
-test("_close → connection offline", () => {
+test("session_state → updates the activity component", () => {
+  const app = makeApp();
+  app.handleEvent({
+    type: "session_state",
+    state: "pending",
+    queued_messages: ["one", "two"],
+  });
+  assert.deepEqual(app._calls.at(-1), ["setActivity", {
+    state: "pending",
+    queued_messages: ["one", "two"],
+  }]);
+});
+
+test("_close → connection and activity offline", () => {
   const app = makeApp();
   app.handleEvent({ type: "_close" });
-  assert.deepEqual(app._calls.at(-1), ["setConn", "offline"]);
+  assert.ok(app._calls.some((call) =>
+    call[0] === "setConn" && call[1] === "offline"
+  ));
+  assert.deepEqual(app._calls.at(-1), ["setActivity", {
+    state: "offline", queued_messages: [],
+  }]);
+});
+
+
+test("multiplex disconnect marks activity OFFLINE and disables stale authority", () => {
+  const app = makeApp();
+  app.onMultiplexOffline();
+  assert.deepEqual(app._calls.at(-1), ["setActivity", {
+    state: "offline", queued_messages: [],
+  }]);
 });
 
 // ── switchChat 切换会话 ──
@@ -137,6 +169,87 @@ test("switchChat resolves title, swaps history, opens the stream", async () => {
   assert.ok(sub, "openStream subscribed on the multiplex socket");
   assert.deepEqual(sub.slice(1, 4), ["m", "b", "c1"], "subscribed the new chat tag");
   assert.deepEqual(app.state.subscribed, { machine: "m", bot: "b", chat_id: "c1" });
+});
+
+test("subscribe acknowledgement loads the initial activity snapshot", async () => {
+  let snapshotRequests = 0;
+  const app = makeApp({
+    api: async (path) => {
+      if (path.startsWith("session_state")) {
+        snapshotRequests += 1;
+        return { ok: true, json: async () => ({
+          state: "stopped", queued_messages: ["kept queued"],
+        }) };
+      }
+      return { ok: true, json: async () => ({ history: [], total: 0 }) };
+    },
+  });
+
+  await app.switchChat("c1");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(snapshotRequests, 0, "snapshot waits for server subscription ack");
+
+  app.onMultiplexSubscribed("m", "b", "c1");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(snapshotRequests, 1);
+  const activityCalls = app._calls.filter((call) => call[0] === "setActivity");
+  assert.deepEqual(activityCalls.at(-1), ["setActivity", {
+    state: "stopped", queued_messages: ["kept queued"],
+  }]);
+});
+
+test("failed activity snapshot becomes OFFLINE instead of authoritative IDLE", async () => {
+  const app = makeApp({
+    api: async (path) => {
+      if (path.startsWith("session_state")) {
+        return { ok: false, status: 502, json: async () => ({}) };
+      }
+      return { ok: true, json: async () => ({ history: [], total: 0 }) };
+    },
+  });
+
+  await app.switchChat("c1");
+  app.onMultiplexSubscribed("m", "b", "c1");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const activityCalls = app._calls.filter((call) => call[0] === "setActivity");
+  assert.deepEqual(activityCalls.at(-1), ["setActivity", {
+    state: "offline", queued_messages: [],
+  }]);
+});
+
+
+test("late activity snapshot cannot overwrite a newly selected chat", async () => {
+  let resolveFirstSnapshot;
+  const firstSnapshot = new Promise((resolve) => { resolveFirstSnapshot = resolve; });
+  const app = makeApp({
+    api: async (path) => {
+      if (path.startsWith("session_state") && path.includes("chat_id=c1")) {
+        return firstSnapshot;
+      }
+      if (path.startsWith("session_state") && path.includes("chat_id=c2")) {
+        return { ok: true, json: async () => ({ state: "pending", queued_messages: ["c2"] }) };
+      }
+      return { ok: true, json: async () => ({ history: [], total: 0 }) };
+    },
+  });
+
+  await app.switchChat("c1");
+  app.onMultiplexSubscribed("m", "b", "c1");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await app.switchChat("c2");
+  app.onMultiplexSubscribed("m", "b", "c2");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  resolveFirstSnapshot({
+    ok: true,
+    json: async () => ({ state: "stopped", queued_messages: ["stale c1"] }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const activityCalls = app._calls.filter((call) => call[0] === "setActivity");
+  assert.deepEqual(activityCalls.at(-1), ["setActivity", {
+    state: "pending", queued_messages: ["c2"],
+  }]);
 });
 
 test("switchChat with a failed history fetch renders an empty log", async () => {
@@ -177,6 +290,138 @@ test("sendText: happy path posts, no error bubble", async () => {
   await app.sendText("hi");
   assert.ok(posted);
   assert.ok(!app._calls.some((c) => c[0] === "addMessage"), "no error message on success");
+});
+
+test("activity STOP guardedly applies the authoritative response", async () => {
+  let request;
+  const app = makeApp({
+    api: async (path, options) => {
+      request = { path, options };
+      return {
+        ok: true,
+        json: async () => ({
+          cancelled: true, state: "stopped", queued_messages: ["kept"],
+        }),
+      };
+    },
+  });
+
+  assert.equal(typeof app.activityEl.onStop, "function");
+  await app.activityEl.onStop();
+
+  assert.equal(request.path, "session/cancel");
+  assert.equal(request.options.method, "POST");
+  assert.deepEqual(JSON.parse(request.options.body), {
+    machine: "m", bot: "b", chat_id: "c",
+  });
+  assert.deepEqual(app._calls.at(-1), ["setActivity", {
+    state: "stopped", queued_messages: ["kept"],
+  }]);
+});
+
+
+test("activity STOP surfaces cancelled false and applies its idle snapshot", async () => {
+  const app = makeApp({
+    api: async () => ({
+      ok: true,
+      json: async () => ({ cancelled: false, state: "idle", queued_messages: [] }),
+    }),
+  });
+
+  await app.activityEl.onStop();
+
+  assert.ok(app._calls.some((call) =>
+    call[0] === "addMessage" && /No active turn/.test(call[2])
+  ));
+  assert.ok(app._calls.some((call) =>
+    call[0] === "setActivity" && call[1].state === "idle"
+  ));
+});
+
+
+test("newer activity event prevents a stale STOP response overwrite", async () => {
+  let resolveStop;
+  const stopResponse = new Promise((resolve) => { resolveStop = resolve; });
+  const app = makeApp({ api: async () => stopResponse });
+
+  const stopRequest = app.activityEl.onStop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  app.handleEvent({
+    type: "session_state", state: "pending", queued_messages: ["newer"],
+  });
+  resolveStop({
+    ok: true,
+    json: async () => ({ cancelled: true, state: "stopped", queued_messages: [] }),
+  });
+  await stopRequest;
+
+  const activityCalls = app._calls.filter((call) => call[0] === "setActivity");
+  assert.deepEqual(activityCalls.at(-1), ["setActivity", {
+    state: "pending", queued_messages: ["newer"],
+  }]);
+});
+
+
+test("newer activity event silences stale non-OK STOP failure after body wait", async () => {
+  let resolveErrorText;
+  const errorText = new Promise((resolve) => { resolveErrorText = resolve; });
+  const app = makeApp({
+    api: async () => ({
+      ok: false,
+      status: 502,
+      text: async () => errorText,
+    }),
+  });
+
+  const stopRequest = app.activityEl.onStop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  app.handleEvent({ type: "session_state", state: "idle", queued_messages: [] });
+  resolveErrorText("upstream failed");
+  await stopRequest;
+
+  assert.ok(!app._calls.some((call) =>
+    call[0] === "addMessage" && /Stop failed/.test(call[2])
+  ));
+});
+
+
+test("newer activity event silences stale rejected STOP failure", async () => {
+  let rejectStop;
+  const stopResponse = new Promise((_resolve, reject) => { rejectStop = reject; });
+  const app = makeApp({ api: async () => stopResponse });
+
+  const stopRequest = app.activityEl.onStop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  app.handleEvent({ type: "session_state", state: "idle", queued_messages: [] });
+  rejectStop(new Error("network failed"));
+  await stopRequest;
+
+  assert.ok(!app._calls.some((call) =>
+    call[0] === "addMessage" && /Stop failed/.test(call[2])
+  ));
+});
+
+
+test("chat switch prevents a stale STOP response overwrite", async () => {
+  let resolveStop;
+  const stopResponse = new Promise((resolve) => { resolveStop = resolve; });
+  const app = makeApp({
+    api: async (path) => path === "session/cancel"
+      ? stopResponse
+      : { ok: true, json: async () => ({ history: [], total: 0 }) },
+  });
+
+  const stopRequest = app.activityEl.onStop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await app.switchChat("other");
+  resolveStop({
+    ok: true,
+    json: async () => ({ cancelled: true, state: "stopped", queued_messages: [] }),
+  });
+  await stopRequest;
+
+  const activityCalls = app._calls.filter((call) => call[0] === "setActivity");
+  assert.notEqual(activityCalls.at(-1)[1].state, "stopped");
 });
 
 // ── loadOlderHistory 加载更早历史 ──
