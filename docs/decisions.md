@@ -487,3 +487,11 @@ WC 化后每个组件都要肉眼手验，迟早漏。加自动测试，但**不
 **根因**：`sessions_list` 虽是 async tool，却在 event loop 直接跑同步磁盘扫描；统一 loader 先遍历全部 Codex rollout 生成 session，再为每个 session 重扫全目录找 path，形成 O(N²)。`backend:agent-sdk-copilot` 也在全量加载之后才过滤，因此查询 Copilot 仍先扫描无关 Codex。另有 `/api/session_info` 创建 `CopilotAgentHistory` 后不 close，每次请求残留一个空闲 `copilot.exe`。
 
 **决定**：不删除 `codex-cli` backend——问题属于 history 聚合层，不是 Codex 执行 backend。`sessions_list`、`/sessions`、`/resume` 的同步历史读取全部进 `asyncio.to_thread`；Codex listing 单次遍历同时返回 `session_id → rollout path`；`backend:` 在 native history 加载前裁剪数据源；`build_session_info` 在 finally 关闭有 lifecycle 的 history implementation。Copilot native 全量 session 尚未接入统一 loader，当前 Copilot 列表仍来自 BoxAgent `session_history.yaml` annotations。
+
+## 2026-08-07 — Copilot runtime prompt 动态注入且 session binding 必须隔离（yait #115 / #116）
+
+**根因**：Router 每 turn 都重建 `append_system_prompt`，但 Copilot backend 旧实现仅在 create/resume 时用 `system_message mode=append`，同一内部 `_session` 的后续 turn 直接跳过，导致 time/BOXAGENT.md/resume/compact context 过期。更严重的是 SessionPool 还 backend 时只清公开 `session_id`，内部 `_session` 和首次创建的 ToolContext 保留；另一个 chat 借到同一 backend 后可能继续前一 conversation/system/tool context。
+
+**决定**：每个内部 `CopilotSession` 显式绑定 `chat_id + session_id + workspace`。send 前 binding 不一致就 disconnect 旧 session，再按目标 create/resume，并用当前 chat 重建 ToolContext。BoxAgent prompt 改用 SDK 1.0.8 的 `system_message mode=customize`，在 `runtime_instructions` section 注册 transform callback；send 前设置当前 turn instructions，完成/取消后清空。该 section 专用于 runtime context，保留 Copilot foundation/safety/tool sections；禁止用会删除 guardrails 的 `mode=replace`。
+
+**验证**：真实 `gpt-5.6-sol` + size=1 SessionPool 顺序执行 chat A → chat B → chat A：两个 chat session ID 不同，chat A 恢复原 session ID；三轮分别只返回各自动态 marker。独立 SDK 实验中同一 session 的 transform 内容 ONE→TWO 每轮生效，resume 后 RESUMED 也生效，runtime 原始 section 每次长度均为 8439、无累计追加。全量 Python **1057 passed + 7 deselected**，Node **103 passed**，pyright 0 error，naming audit 无新增。

@@ -76,6 +76,8 @@ class TestAgentSDKCopilot:
         backend = AgentSDKCopilot(workspace="/tmp", model="old-model", bot_name="t")
 
         class Session:
+            session_id = "session-1"
+
             async def set_model(self, model, *, context_tier=None):
                 switched_models.append((model, context_tier))
 
@@ -84,6 +86,9 @@ class TestAgentSDKCopilot:
 
         backend._session = Session()
         backend._client = object()
+        backend.session_id = "session-1"
+        backend._bound_session_id = "session-1"
+        backend._bound_workspace = "/tmp"
 
         await backend.send("hello", object(), model="new-model")
 
@@ -118,6 +123,155 @@ class TestAgentSDKCopilot:
         await backend._ensure_session(model="", chat_id="chat")
 
         assert options_seen[0]["context_tier"] == "long_context"
+        assert options_seen[0]["system_message"]["mode"] == "customize"
+        assert callable(
+            options_seen[0]["system_message"]["sections"]["runtime_instructions"]["action"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_runtime_instructions_refresh_on_every_turn(self):
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+
+        runtime_prompts = []
+        options_seen = []
+        backend = AgentSDKCopilot(workspace="/tmp", bot_name="t")
+
+        class Session:
+            session_id = "session-1"
+
+            async def send(self, _message):
+                system_message = options_seen[0]["system_message"]
+                transform = system_message["sections"]["runtime_instructions"]["action"]
+                runtime_prompts.append(transform("COPILOT RUNTIME"))
+                backend._turn_complete.set()
+
+            async def disconnect(self):
+                return None
+
+        class Client:
+            async def create_session(self, **options):
+                options_seen.append(options)
+                return Session()
+
+        backend._client = Client()
+
+        await backend.send(
+            "first", object(), chat_id="chat-1", append_system_prompt="BOXAGENT ONE",
+        )
+        await backend.send(
+            "second", object(), chat_id="chat-1", append_system_prompt="BOXAGENT TWO",
+        )
+
+        assert options_seen[0]["system_message"]["mode"] == "customize"
+        assert runtime_prompts == [
+            "COPILOT RUNTIME\n\nBOXAGENT ONE",
+            "COPILOT RUNTIME\n\nBOXAGENT TWO",
+        ]
+        assert backend._current_runtime_instructions == ""
+
+    @pytest.mark.asyncio
+    async def test_rebinds_internal_session_when_chat_changes(self, monkeypatch):
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+        from boxagent.agent_env import AgentEnv
+        import boxagent.tools.adapters.copilot_sdk as tool_adapter
+
+        sessions = []
+        tool_chat_ids = []
+        monkeypatch.setattr(
+            tool_adapter,
+            "build_tools",
+            lambda *, ctx, env: tool_chat_ids.append(ctx.chat_id) or [],
+        )
+        backend = AgentSDKCopilot(workspace="/tmp", bot_name="t")
+
+        class Session:
+            def __init__(self, session_id):
+                self.session_id = session_id
+                self.messages = []
+                self.disconnect_count = 0
+
+            async def send(self, message):
+                self.messages.append(message)
+                backend._turn_complete.set()
+
+            async def disconnect(self):
+                self.disconnect_count += 1
+
+        class Client:
+            async def create_session(self, **_options):
+                session = Session(f"session-{len(sessions) + 1}")
+                sessions.append(session)
+                return session
+
+        backend._client = Client()
+
+        from boxagent.sessions import SessionPool
+
+        pool = SessionPool(size=1, bot_name="t")
+        pool.start(lambda: backend)
+        try:
+            borrowed = await pool.acquire("chat-a")
+            await borrowed.send(
+                "chat a", object(), chat_id="chat-a", env=AgentEnv(chat_id="chat-a"),
+            )
+            pool.release("chat-a", borrowed)
+
+            borrowed = await pool.acquire("chat-b")
+            await borrowed.send(
+                "chat b", object(), chat_id="chat-b", env=AgentEnv(chat_id="chat-b"),
+            )
+
+            assert len(sessions) == 2
+            assert sessions[0].messages == ["chat a"]
+            assert sessions[0].disconnect_count == 1
+            assert sessions[1].messages == ["chat b"]
+            assert tool_chat_ids == ["chat-a", "chat-b"]
+            assert backend.session_id == "session-2"
+            assert backend._bound_chat_id == "chat-b"
+            assert backend._bound_session_id == "session-2"
+            pool.release("chat-b", borrowed)
+        finally:
+            await pool.stop()
+
+    @pytest.mark.asyncio
+    async def test_rebinds_to_requested_persisted_session(self):
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+
+        created_sessions = []
+        resumed_session_ids = []
+        backend = AgentSDKCopilot(workspace="/tmp", bot_name="t")
+
+        class Session:
+            def __init__(self, session_id):
+                self.session_id = session_id
+                self.disconnect_count = 0
+
+            async def send(self, _message):
+                backend._turn_complete.set()
+
+            async def disconnect(self):
+                self.disconnect_count += 1
+
+        class Client:
+            async def create_session(self, **_options):
+                session = Session("session-created")
+                created_sessions.append(session)
+                return session
+
+            async def resume_session(self, session_id, **_options):
+                resumed_session_ids.append(session_id)
+                return Session(session_id)
+
+        backend._client = Client()
+        await backend.send("first", object(), chat_id="chat-a")
+
+        backend.session_id = "session-persisted-b"
+        await backend.send("second", object(), chat_id="chat-b")
+
+        assert created_sessions[0].disconnect_count == 1
+        assert resumed_session_ids == ["session-persisted-b"]
+        assert backend._bound_chat_id == "chat-b"
+        assert backend._bound_session_id == "session-persisted-b"
 
     @pytest.mark.asyncio
     async def test_cancel_when_idle_no_session(self):
@@ -168,7 +322,11 @@ class TestAgentSDKCopilot:
 
         monkeypatch.setattr(module, "_acquire_shared_client", delayed_acquire)
         backend.start()
-        first_turn = asyncio.create_task(backend.send("first", module._deny_all))
+        first_turn = asyncio.create_task(backend.send(
+            "first",
+            module._deny_all,
+            append_system_prompt="BOXAGENT CANCELLED",
+        ))
         await asyncio.wait_for(startup_started.wait(), timeout=1)
         cancellation = asyncio.create_task(backend.cancel())
         await asyncio.sleep(0)
@@ -177,6 +335,7 @@ class TestAgentSDKCopilot:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(first_turn, timeout=1)
 
+        assert backend._current_runtime_instructions == ""
         assert session.messages == []
         await backend.send("second", module._deny_all)
         assert session.messages == ["second"]

@@ -167,6 +167,8 @@ sessions/browser → history → 后端原生 transcript 文件
 
 session 持久化由 backend 自己负责，BoxAgent 只在 `Storage` 里记 `chat_id → session_id` 绑定。MCP 挂载由 `agent/mcp_endpoints.py:pick_mcp_endpoints()` 统一决定哪些端点（base/telegram）该上，各 backend 用各自的语法落实。
 
+Copilot backend 的内部 `CopilotSession` 还绑定 `chat_id + session_id + workspace`：pooled backend 换绑时必须 disconnect 后按目标 create/resume，不能只覆盖公开 `session_id`。BoxAgent 每 turn 的 system context 走 Copilot `system_message customize → runtime_instructions transform`，保留 SDK guardrails，同时动态刷新 BOXAGENT.md 与 resume/compact one-shot context。
+
 ## /sessions 与 /resume 的关系
 
 `/sessions` slash 命令（`router/commands/workspace.py`）和 MCP `sessions_list` 工具（`tools/builtin/sessions.py`）都调 `sessions/browser/format_sessions_list()`，输出合并后的统一列表。磁盘扫描统一经 `asyncio.to_thread` 离开 event loop；`backend:` filter 会在加载前裁掉无关的 native history（例如查 Copilot 时不碰 Codex）。`_load_all_unified_sessions()` 最多合并三个数据源：

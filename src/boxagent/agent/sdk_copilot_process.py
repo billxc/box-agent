@@ -131,6 +131,10 @@ class AgentSDKCopilot(AgentBackend):
     _client: CopilotClient | None = field(default=None, init=False, repr=False)
     _holds_shared: bool = field(default=False, init=False, repr=False)
     _session: CopilotSession | None = field(default=None, init=False, repr=False)
+    _bound_chat_id: str = field(default="", init=False, repr=False)
+    _bound_session_id: str | None = field(default=None, init=False, repr=False)
+    _bound_workspace: str = field(default="", init=False, repr=False)
+    _current_runtime_instructions: str = field(default="", init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
@@ -159,12 +163,7 @@ class AgentSDKCopilot(AgentBackend):
         await self.cancel()
         if turn_finished is not None:
             await turn_finished.wait()
-        if self._session is not None:
-            try:
-                await self._session.disconnect()
-            except Exception as e:
-                logger.warning("CopilotSession.disconnect failed: %s", e)
-            self._session = None
+        await self._disconnect_internal_session()
         if self._holds_shared:
             await _release_shared_client()
             self._holds_shared = False
@@ -197,28 +196,21 @@ class AgentSDKCopilot(AgentBackend):
         self.record_received_stream = False
         self.last_turn_failed = False
         self.last_turn_error = ""
-        had_session = self._session is not None
+        self._current_runtime_instructions = append_system_prompt
+        session_rebound = False
 
         try:
             await self._ensure_started()
             if turn_cancellation.is_set():
                 return
 
-            # Copilot SDK only accepts ``system_message`` at create_session time
-            # (no per-turn override). The first turn's append_system_prompt
-            # therefore sticks for the whole session — to refresh it the caller
-            # must reset_session() (or do anything that drops the session, e.g.
-            # /new, /compact, /backend). Static parts of BoxAgent context (bot
-            # name, workspace, BOXAGENT.md, peer list) match this lifecycle
-            # well; dynamic parts (time, running_tasks) drift across turns.
-            await self._ensure_session(
+            session_rebound = await self._ensure_session(
                 model=model or self.model,
-                append_system_prompt=append_system_prompt,
                 chat_id=chat_id,
                 env=env,
             )
             if turn_cancellation.is_set():
-                if not had_session:
+                if session_rebound:
                     await self._discard_session()
                 return
 
@@ -249,6 +241,7 @@ class AgentSDKCopilot(AgentBackend):
             except Exception:
                 pass
         finally:
+            self._current_runtime_instructions = ""
             self._active_callback = None
             self.state = "idle"
             self._idle_event.set()
@@ -292,12 +285,7 @@ class AgentSDKCopilot(AgentBackend):
         await self.cancel()
         if turn_finished is not None:
             await turn_finished.wait()
-        if self._session is not None:
-            try:
-                await self._session.disconnect()
-            except Exception as e:
-                logger.warning("CopilotSession.disconnect on reset failed: %s", e)
-            self._session = None
+        await self._disconnect_internal_session()
         self.session_id = None
 
     async def wait_idle(self) -> None:
@@ -340,16 +328,46 @@ class AgentSDKCopilot(AgentBackend):
 
     # ── Internal ──
 
-    async def _discard_session(self) -> None:
+    def _transform_runtime_instructions(self, existing: str) -> str:
+        current = self._current_runtime_instructions
+        if not current:
+            return existing
+        return f"{existing}\n\n{current}"
+
+    def _session_binding_matches(self, chat_id: str) -> bool:
+        return (
+            self._session is not None
+            and self._bound_chat_id == chat_id
+            and self._bound_session_id == self.session_id
+            and self._bound_workspace == self.workspace
+        )
+
+    def _bind_internal_session(self, chat_id: str) -> None:
+        assert self._session is not None
+        self.session_id = self._session.session_id
+        self._bound_chat_id = chat_id
+        self._bound_session_id = self.session_id
+        self._bound_workspace = self.workspace
+
+    def _clear_session_binding(self) -> None:
+        self._bound_chat_id = ""
+        self._bound_session_id = None
+        self._bound_workspace = ""
+
+    async def _disconnect_internal_session(self) -> None:
         session = self._session
         self._session = None
-        self.session_id = None
+        self._clear_session_binding()
         if session is None:
             return
         try:
             await session.disconnect()
         except Exception as e:
-            logger.warning("CopilotSession.disconnect after cancel failed: %s", e)
+            logger.warning("CopilotSession.disconnect failed: %s", e)
+
+    async def _discard_session(self) -> None:
+        await self._disconnect_internal_session()
+        self.session_id = None
 
     async def _ensure_started(self) -> None:
         if self._client is not None:
@@ -361,19 +379,29 @@ class AgentSDKCopilot(AgentBackend):
         self,
         *,
         model: str,
-        append_system_prompt: str = "",
         chat_id: str = "",
         env: "AgentEnv | None" = None,
-    ) -> None:
+    ) -> bool:
+        effective_chat_id = chat_id or (env.chat_id if env is not None else "")
+        if self._session_binding_matches(effective_chat_id):
+            return False
+
+        requested_session_id = self.session_id
         if self._session is not None:
-            return
+            await self._disconnect_internal_session()
+            self.session_id = requested_session_id
+
         # Trigger tool registration side-effect so adapter can see them.
         import boxagent.tools.builtin  # noqa: F401
         from boxagent.tools import ToolContext
         from boxagent.tools.adapters.copilot_sdk import build_tools
 
-        tool_ctx = ToolContext(bot_name=self.bot_name, chat_id=chat_id, gateway=self.gateway)
-        sdk_tools = build_tools(ctx=tool_ctx, env=env) if env is not None else []
+        tool_context = ToolContext(
+            bot_name=self.bot_name,
+            chat_id=effective_chat_id,
+            gateway=self.gateway,
+        )
+        sdk_tools = build_tools(ctx=tool_context, env=env) if env is not None else []
 
         kwargs: dict[str, Any] = {
             "on_permission_request": (
@@ -382,16 +410,19 @@ class AgentSDKCopilot(AgentBackend):
             "on_event": self._on_event,
             "working_directory": self.workspace or None,
             "context_tier": self.context_tier,
+            "system_message": {
+                "mode": "customize",
+                "sections": {
+                    "runtime_instructions": {
+                        "action": self._transform_runtime_instructions,
+                    },
+                },
+            },
             # Text increments arrive as assistant.message_delta events.
             "streaming": True,
         }
         if model:
             kwargs["model"] = model
-        if append_system_prompt:
-            kwargs["system_message"] = {
-                "mode": "append",
-                "content": append_system_prompt,
-            }
         if sdk_tools:
             kwargs["tools"] = sdk_tools
 
@@ -400,8 +431,9 @@ class AgentSDKCopilot(AgentBackend):
                 self._session = await self._client.resume_session(  # type: ignore[union-attr]
                     self.session_id, **kwargs,
                 )
+                self._bind_internal_session(effective_chat_id)
                 logger.info("Copilot resumed session %s", self.session_id)
-                return
+                return True
             except Exception as e:
                 logger.warning(
                     "Copilot resume_session(%s) failed (%s); creating fresh",
@@ -410,8 +442,9 @@ class AgentSDKCopilot(AgentBackend):
                 self.session_id = None
 
         self._session = await self._client.create_session(**kwargs)  # type: ignore[union-attr]
-        self.session_id = self._session.session_id
+        self._bind_internal_session(effective_chat_id)
         logger.info("Copilot created session %s", self.session_id)
+        return True
 
     def _on_event(self, event: Any) -> None:
         """Translate one Copilot ``SessionEvent`` into ``AgentCallback`` calls.
