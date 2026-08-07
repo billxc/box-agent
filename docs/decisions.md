@@ -487,3 +487,11 @@ WC 化后每个组件都要肉眼手验，迟早漏。加自动测试，但**不
 **根因**：`sessions_list` 虽是 async tool，却在 event loop 直接跑同步磁盘扫描；统一 loader 先遍历全部 Codex rollout 生成 session，再为每个 session 重扫全目录找 path，形成 O(N²)。`backend:agent-sdk-copilot` 也在全量加载之后才过滤，因此查询 Copilot 仍先扫描无关 Codex。另有 `/api/session_info` 创建 `CopilotAgentHistory` 后不 close，每次请求残留一个空闲 `copilot.exe`。
 
 **决定**：不删除 `codex-cli` backend——问题属于 history 聚合层，不是 Codex 执行 backend。`sessions_list`、`/sessions`、`/resume` 的同步历史读取全部进 `asyncio.to_thread`；Codex listing 单次遍历同时返回 `session_id → rollout path`；`backend:` 在 native history 加载前裁剪数据源；`build_session_info` 在 finally 关闭有 lifecycle 的 history implementation。Copilot native 全量 session 尚未接入统一 loader，当前 Copilot 列表仍来自 BoxAgent `session_history.yaml` annotations。
+
+## 2026-08-07 — Copilot runtime prompt 动态注入且 session binding 必须隔离（yait #115 / #116）
+
+**根因**：Router 每 turn 都重建 `append_system_prompt`，但 Copilot backend 旧实现仅在 create/resume 时用 `system_message mode=append`，同一内部 `_session` 的后续 turn 直接跳过，导致 time/BOXAGENT.md/resume/compact context 过期。更严重的是 SessionPool 还 backend 时只清公开 `session_id`，内部 `_session` 和首次创建的 ToolContext 保留；另一个 chat 借到同一 backend 后可能继续前一 conversation/system/tool context。
+
+**决定**：不把 Pool binding 和 cancel rollback 编进 backend hidden state。内部 `CopilotSession` 只存活一个 turn：send 按公开 `session_id` create/resume，并用当前 chat 重建 ToolContext；完成/取消后立即 disconnect，仅保留公开 session ID 给 Pool capture。Resume 任意失败都让 turn 明确失败并保留原 ID 供重试，不再 catch-all 后静默 create fresh。BoxAgent prompt 使用 SDK 1.0.8 的 `system_message mode=customize`，在 `runtime_instructions` section 注册只捕获当前 turn instructions 的 transform callback；该 callback 随 turn session 销毁。该 section 专用于 runtime context，保留 Copilot foundation/safety/tool sections；禁止使用会删除 guardrails 的 `mode=replace`。
+
+**验证**：真实 `gpt-5.6-sol` + production Web/Router/SessionPool 依次执行 chat A/B/C/D/A，所有 marker 与 session ID 隔离，A 恢复原 ID；log_event 的 meta 分别记录当前 D/A chat_id。STOP 后同一 session ID 继续并读到新 prompt；进程重启后同一 session ID resume 并读到新 prompt；`/compact` 后新 session 同时读到旧 secret summary 与更新后的 marker。独立 SDK 实验中 transform ONE→TWO、resume RESUMED 均生效，runtime 原始 section 每次长度同为 8439、无累计追加。全量 Python **1058 passed + 7 deselected**，Node **103 passed**，pyright 0 error，naming audit 无新增。
