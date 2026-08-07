@@ -197,21 +197,18 @@ class AgentSDKCopilot(AgentBackend):
         self.last_turn_failed = False
         self.last_turn_error = ""
         self._current_runtime_instructions = append_system_prompt
-        session_attached_this_turn = False
 
         try:
             await self._ensure_started()
             if turn_cancellation.is_set():
                 return
 
-            session_attached_this_turn = await self._ensure_session(
+            await self._ensure_session(
                 model=model or self.model,
                 chat_id=chat_id,
                 env=env,
             )
             if turn_cancellation.is_set():
-                if session_attached_this_turn:
-                    await self._discard_session()
                 return
 
             # Allow per-turn model override even after session start.
@@ -365,10 +362,6 @@ class AgentSDKCopilot(AgentBackend):
         except Exception as e:
             logger.warning("CopilotSession.disconnect failed: %s", e)
 
-    async def _discard_session(self) -> None:
-        await self._disconnect_internal_session()
-        self.session_id = None
-
     async def _ensure_started(self) -> None:
         if self._client is not None:
             return
@@ -381,10 +374,10 @@ class AgentSDKCopilot(AgentBackend):
         model: str,
         chat_id: str = "",
         env: "AgentEnv | None" = None,
-    ) -> bool:
+    ) -> None:
         effective_chat_id = chat_id or (env.chat_id if env is not None else "")
         if self._session_binding_matches(effective_chat_id):
-            return False
+            return
 
         requested_session_id = self.session_id
         if self._session is not None:
@@ -433,7 +426,7 @@ class AgentSDKCopilot(AgentBackend):
                 )
                 self._bind_internal_session(effective_chat_id)
                 logger.info("Copilot resumed session %s", self.session_id)
-                return True
+                return
             except Exception as e:
                 logger.warning(
                     "Copilot resume_session(%s) failed (%s); creating fresh",
@@ -444,7 +437,6 @@ class AgentSDKCopilot(AgentBackend):
         self._session = await self._client.create_session(**kwargs)  # type: ignore[union-attr]
         self._bind_internal_session(effective_chat_id)
         logger.info("Copilot created session %s", self.session_id)
-        return True
 
     def _on_event(self, event: Any) -> None:
         """Translate one Copilot ``SessionEvent`` into ``AgentCallback`` calls.
