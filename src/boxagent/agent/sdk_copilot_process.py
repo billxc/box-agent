@@ -131,10 +131,6 @@ class AgentSDKCopilot(AgentBackend):
     _client: CopilotClient | None = field(default=None, init=False, repr=False)
     _holds_shared: bool = field(default=False, init=False, repr=False)
     _session: CopilotSession | None = field(default=None, init=False, repr=False)
-    _bound_chat_id: str = field(default="", init=False, repr=False)
-    _bound_session_id: str | None = field(default=None, init=False, repr=False)
-    _bound_workspace: str = field(default="", init=False, repr=False)
-    _current_runtime_instructions: str = field(default="", init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
@@ -196,7 +192,6 @@ class AgentSDKCopilot(AgentBackend):
         self.record_received_stream = False
         self.last_turn_failed = False
         self.last_turn_error = ""
-        self._current_runtime_instructions = append_system_prompt
 
         try:
             await self._ensure_started()
@@ -206,20 +201,11 @@ class AgentSDKCopilot(AgentBackend):
             await self._ensure_session(
                 model=model or self.model,
                 chat_id=chat_id,
+                runtime_instructions=append_system_prompt,
                 env=env,
             )
             if turn_cancellation.is_set():
                 return
-
-            # Allow per-turn model override even after session start.
-            if model and model != self.model:
-                try:
-                    await self._session.set_model(  # type: ignore[union-attr]
-                        model,
-                        context_tier=self.context_tier,
-                    )
-                except Exception as e:
-                    logger.warning("Copilot set_model(%s) failed: %s", model, e)
 
             await self._session.send(message)  # type: ignore[union-attr]
             await self._turn_complete.wait()
@@ -238,7 +224,7 @@ class AgentSDKCopilot(AgentBackend):
             except Exception:
                 pass
         finally:
-            self._current_runtime_instructions = ""
+            await self._disconnect_internal_session()
             self._active_callback = None
             self.state = "idle"
             self._idle_event.set()
@@ -325,36 +311,9 @@ class AgentSDKCopilot(AgentBackend):
 
     # ── Internal ──
 
-    def _transform_runtime_instructions(self, existing: str) -> str:
-        current = self._current_runtime_instructions
-        if not current:
-            return existing
-        return f"{existing}\n\n{current}"
-
-    def _session_binding_matches(self, chat_id: str) -> bool:
-        return (
-            self._session is not None
-            and self._bound_chat_id == chat_id
-            and self._bound_session_id == self.session_id
-            and self._bound_workspace == self.workspace
-        )
-
-    def _bind_internal_session(self, chat_id: str) -> None:
-        assert self._session is not None
-        self.session_id = self._session.session_id
-        self._bound_chat_id = chat_id
-        self._bound_session_id = self.session_id
-        self._bound_workspace = self.workspace
-
-    def _clear_session_binding(self) -> None:
-        self._bound_chat_id = ""
-        self._bound_session_id = None
-        self._bound_workspace = ""
-
     async def _disconnect_internal_session(self) -> None:
         session = self._session
         self._session = None
-        self._clear_session_binding()
         if session is None:
             return
         try:
@@ -373,16 +332,13 @@ class AgentSDKCopilot(AgentBackend):
         *,
         model: str,
         chat_id: str = "",
+        runtime_instructions: str = "",
         env: "AgentEnv | None" = None,
     ) -> None:
-        effective_chat_id = chat_id or (env.chat_id if env is not None else "")
-        if self._session_binding_matches(effective_chat_id):
-            return
-
-        requested_session_id = self.session_id
         if self._session is not None:
             await self._disconnect_internal_session()
-            self.session_id = requested_session_id
+
+        effective_chat_id = chat_id or (env.chat_id if env is not None else "")
 
         # Trigger tool registration side-effect so adapter can see them.
         import boxagent.tools.builtin  # noqa: F401
@@ -396,6 +352,11 @@ class AgentSDKCopilot(AgentBackend):
         )
         sdk_tools = build_tools(ctx=tool_context, env=env) if env is not None else []
 
+        def transform_runtime_instructions(existing: str) -> str:
+            if not runtime_instructions:
+                return existing
+            return f"{existing}\n\n{runtime_instructions}"
+
         kwargs: dict[str, Any] = {
             "on_permission_request": (
                 PermissionHandler.approve_all if self.yolo else _deny_all
@@ -407,7 +368,7 @@ class AgentSDKCopilot(AgentBackend):
                 "mode": "customize",
                 "sections": {
                     "runtime_instructions": {
-                        "action": self._transform_runtime_instructions,
+                        "action": transform_runtime_instructions,
                     },
                 },
             },
@@ -420,22 +381,15 @@ class AgentSDKCopilot(AgentBackend):
             kwargs["tools"] = sdk_tools
 
         if self.session_id:
-            try:
-                self._session = await self._client.resume_session(  # type: ignore[union-attr]
-                    self.session_id, **kwargs,
-                )
-                self._bind_internal_session(effective_chat_id)
-                logger.info("Copilot resumed session %s", self.session_id)
-                return
-            except Exception as e:
-                logger.warning(
-                    "Copilot resume_session(%s) failed (%s); creating fresh",
-                    self.session_id, e,
-                )
-                self.session_id = None
+            self._session = await self._client.resume_session(  # type: ignore[union-attr]
+                self.session_id, **kwargs,
+            )
+            self.session_id = self._session.session_id
+            logger.info("Copilot resumed session %s", self.session_id)
+            return
 
         self._session = await self._client.create_session(**kwargs)  # type: ignore[union-attr]
-        self._bind_internal_session(effective_chat_id)
+        self.session_id = self._session.session_id
         logger.info("Copilot created session %s", self.session_id)
 
     def _on_event(self, event: Any) -> None:

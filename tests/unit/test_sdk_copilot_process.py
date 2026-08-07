@@ -69,30 +69,37 @@ class TestAgentSDKCopilot:
         assert backend.record_received_stream is True
 
     @pytest.mark.asyncio
-    async def test_per_turn_model_switch_awaits_sdk_method(self):
+    async def test_per_turn_model_override_is_passed_to_resume(self):
         from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
 
-        switched_models = []
-        backend = AgentSDKCopilot(workspace="/tmp", model="old-model", bot_name="t")
+        options_seen = []
+        backend = AgentSDKCopilot(
+            workspace="/tmp",
+            session_id="session-1",
+            model="old-model",
+            bot_name="t",
+        )
 
         class Session:
             session_id = "session-1"
 
-            async def set_model(self, model, *, context_tier=None):
-                switched_models.append((model, context_tier))
-
             async def send(self, _message):
                 backend._turn_complete.set()
 
-        backend._session = Session()
-        backend._client = object()
-        backend.session_id = "session-1"
-        backend._bound_session_id = "session-1"
-        backend._bound_workspace = "/tmp"
+            async def disconnect(self):
+                return None
+
+        class Client:
+            async def resume_session(self, _session_id, **options):
+                options_seen.append(options)
+                return Session()
+
+        backend._client = Client()
 
         await backend.send("hello", object(), model="new-model")
 
-        assert switched_models == [("new-model", "long_context")]
+        assert options_seen[0]["model"] == "new-model"
+        assert options_seen[0]["context_tier"] == "long_context"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("session_id", [None, "session-existing"])
@@ -139,8 +146,11 @@ class TestAgentSDKCopilot:
         class Session:
             session_id = "session-1"
 
+            def __init__(self, options):
+                self.options = options
+
             async def send(self, _message):
-                system_message = options_seen[0]["system_message"]
+                system_message = self.options["system_message"]
                 transform = system_message["sections"]["runtime_instructions"]["action"]
                 runtime_prompts.append(transform("COPILOT RUNTIME"))
                 backend._turn_complete.set()
@@ -151,7 +161,11 @@ class TestAgentSDKCopilot:
         class Client:
             async def create_session(self, **options):
                 options_seen.append(options)
-                return Session()
+                return Session(options)
+
+            async def resume_session(self, _session_id, **options):
+                options_seen.append(options)
+                return Session(options)
 
         backend._client = Client()
 
@@ -162,15 +176,17 @@ class TestAgentSDKCopilot:
             "second", object(), chat_id="chat-1", append_system_prompt="BOXAGENT TWO",
         )
 
-        assert options_seen[0]["system_message"]["mode"] == "customize"
+        assert [options["system_message"]["mode"] for options in options_seen] == [
+            "customize", "customize",
+        ]
         assert runtime_prompts == [
             "COPILOT RUNTIME\n\nBOXAGENT ONE",
             "COPILOT RUNTIME\n\nBOXAGENT TWO",
         ]
-        assert backend._current_runtime_instructions == ""
+        assert backend._session is None
 
     @pytest.mark.asyncio
-    async def test_rebinds_internal_session_when_chat_changes(self, monkeypatch):
+    async def test_pool_rebuilds_session_and_tool_context_per_chat(self, monkeypatch):
         from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
         from boxagent.agent_env import AgentEnv
         import boxagent.tools.adapters.copilot_sdk as tool_adapter
@@ -225,16 +241,16 @@ class TestAgentSDKCopilot:
             assert sessions[0].messages == ["chat a"]
             assert sessions[0].disconnect_count == 1
             assert sessions[1].messages == ["chat b"]
+            assert sessions[1].disconnect_count == 1
             assert tool_chat_ids == ["chat-a", "chat-b"]
             assert backend.session_id == "session-2"
-            assert backend._bound_chat_id == "chat-b"
-            assert backend._bound_session_id == "session-2"
+            assert backend._session is None
             pool.release("chat-b", borrowed)
         finally:
             await pool.stop()
 
     @pytest.mark.asyncio
-    async def test_rebinds_to_requested_persisted_session(self):
+    async def test_resumes_requested_persisted_session_on_next_turn(self):
         from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
 
         created_sessions = []
@@ -270,8 +286,44 @@ class TestAgentSDKCopilot:
 
         assert created_sessions[0].disconnect_count == 1
         assert resumed_session_ids == ["session-persisted-b"]
-        assert backend._bound_chat_id == "chat-b"
-        assert backend._bound_session_id == "session-persisted-b"
+        assert backend.session_id == "session-persisted-b"
+        assert backend._session is None
+
+    @pytest.mark.asyncio
+    async def test_resume_failure_preserves_session_id_for_retry(self):
+        from boxagent.agent.sdk_copilot_process import AgentSDKCopilot
+
+        create_count = 0
+        errors = []
+        backend = AgentSDKCopilot(
+            workspace="/tmp",
+            session_id="session-persisted",
+            bot_name="t",
+        )
+
+        class Callback:
+            async def on_error(self, error):
+                errors.append(error)
+
+        class Client:
+            async def resume_session(self, _session_id, **_options):
+                raise RuntimeError("temporary auth network failure")
+
+            async def create_session(self, **_options):
+                nonlocal create_count
+                create_count += 1
+                raise AssertionError("must not create a fresh session")
+
+        backend._client = Client()
+
+        await backend.send("retry later", Callback(), chat_id="chat-1")
+
+        assert backend.last_turn_failed is True
+        assert "temporary auth network failure" in backend.last_turn_error
+        assert backend.session_id == "session-persisted"
+        assert backend._session is None
+        assert create_count == 0
+        assert errors == [backend.last_turn_error]
 
     @pytest.mark.asyncio
     async def test_cancel_when_idle_no_session(self):
@@ -335,7 +387,7 @@ class TestAgentSDKCopilot:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(first_turn, timeout=1)
 
-        assert backend._current_runtime_instructions == ""
+        assert backend._session is None
         assert session.messages == []
         await backend.send("second", module._deny_all)
         assert session.messages == ["second"]

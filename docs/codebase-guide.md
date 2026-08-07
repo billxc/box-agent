@@ -167,7 +167,7 @@ sessions/browser → history → 后端原生 transcript 文件
 
 session 持久化由 backend 自己负责，BoxAgent 只在 `Storage` 里记 `chat_id → session_id` 绑定。MCP 挂载由 `agent/mcp_endpoints.py:pick_mcp_endpoints()` 统一决定哪些端点（base/telegram）该上，各 backend 用各自的语法落实。
 
-Copilot backend 的内部 `CopilotSession` 还绑定 `chat_id + session_id + workspace`：pooled backend 换绑时必须 disconnect 后按目标 create/resume，不能只覆盖公开 `session_id`。BoxAgent 每 turn 的 system context 走 Copilot `system_message customize → runtime_instructions transform`，保留 SDK guardrails，同时动态刷新 BOXAGENT.md 与 resume/compact one-shot context。
+Copilot backend 不跨 turn 保留内部 `CopilotSession`：每 turn 按 Pool 恢复的公开 `session_id` create/resume，完成或取消后立即 disconnect，只把 session ID 交回 Pool 持久化。这样 pooled backend 没有跨 chat 的隐藏 conversation/ToolContext 状态。BoxAgent 每 turn 的 system context 在 create/resume 时走 Copilot `system_message customize → runtime_instructions transform`，保留 SDK guardrails，同时动态刷新 BOXAGENT.md 与 resume/compact one-shot context。
 
 ## /sessions 与 /resume 的关系
 
