@@ -197,20 +197,20 @@ class AgentSDKCopilot(AgentBackend):
         self.last_turn_failed = False
         self.last_turn_error = ""
         self._current_runtime_instructions = append_system_prompt
-        session_rebound = False
+        session_attached_this_turn = False
 
         try:
             await self._ensure_started()
             if turn_cancellation.is_set():
                 return
 
-            session_rebound = await self._ensure_session(
+            session_attached_this_turn = await self._ensure_session(
                 model=model or self.model,
                 chat_id=chat_id,
                 env=env,
             )
             if turn_cancellation.is_set():
-                if session_rebound:
+                if session_attached_this_turn:
                     await self._discard_session()
                 return
 
